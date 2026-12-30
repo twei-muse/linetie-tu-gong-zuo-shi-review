@@ -1239,14 +1239,29 @@ function ExportTab({
     ? sizedStickers.reduce((sum, s) => sum + (s.imageSize ?? 0), 0) / sizedStickers.length
     : 0;
   const complexSources = avgSourceBytes > 512 * 1024;
-  const calibratedMsPerFrame = complexSources ? calibration.complex : calibration.flat;
-  // Calibrated band is widened (x0.6-x1.8) to absorb within-class
-  // variance the average-size proxy cannot see (W-LT10-01).
+  // W-LT11-01: near the flat/complex boundary (average source size
+  // within 0.75x-1.5x of the 512KB threshold) the two classes are
+  // similar enough that borrowing the other bucket's calibration —
+  // with an even wider band — beats falling back to the uncalibrated
+  // conservative estimate. Far from the boundary buckets stay separate.
+  const nearBucketBoundary = avgSourceBytes >= 384 * 1024 && avgSourceBytes <= 768 * 1024;
+  const ownCalibration = complexSources ? calibration.complex : calibration.flat;
+  const borrowedCalibration =
+    ownCalibration === null && nearBucketBoundary
+      ? complexSources
+        ? calibration.flat
+        : calibration.complex
+      : null;
+  const calibratedMsPerFrame = ownCalibration ?? borrowedCalibration;
+  // Calibrated band is widened (x0.6-x1.8, borrowed x0.5-x2.0) to
+  // absorb within-class variance the proxy cannot see (W-LT10-01).
+  const bandLow = borrowedCalibration ? 0.5 : 0.6;
+  const bandHigh = borrowedCalibration ? 2.0 : 1.8;
   const estLowSec = calibratedMsPerFrame
-    ? Math.max(1, Math.round((totalFrames * calibratedMsPerFrame * 0.6) / 1000))
+    ? Math.max(1, Math.round((totalFrames * calibratedMsPerFrame * bandLow) / 1000))
     : Math.max(1, Math.round((totalFrames * (complexSources ? 45 : 20)) / 1000));
   const estHighSec = calibratedMsPerFrame
-    ? Math.max(estLowSec + 1, Math.round((totalFrames * calibratedMsPerFrame * 1.8) / 1000))
+    ? Math.max(estLowSec + 1, Math.round((totalFrames * calibratedMsPerFrame * bandHigh) / 1000))
     : Math.max(estLowSec + 1, Math.round((totalFrames * (complexSources ? 135 : 90)) / 1000));
   const highFrameStickers = stickers.filter((s) => s.frames >= 16);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
@@ -1346,7 +1361,7 @@ function ExportTab({
       if (e instanceof DOMException && e.name === "AbortError") {
         const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
         notify(
-          `匯出已取消（數字為取消前已完成的部分，極快取消可能為 0）：已產生 ${done}/${total} 檔（${framesDone} 格畫面，耗時 ${elapsed} 秒）已捨棄，清單未更新；「上次耗時」維持前一次完成的紀錄`,
+          `匯出已取消，不會產生檔案（數字為取消前已完成的部分，極快取消可能為 0）：已產生 ${done}/${total} 檔（${framesDone} 格畫面，耗時 ${elapsed} 秒）已捨棄，清單未更新；「上次耗時」維持前一次完成的紀錄`,
         );
       } else {
         notify(e instanceof Error ? e.message : "匯出產生失敗");
@@ -1437,7 +1452,7 @@ function ExportTab({
     } catch (e) {
       notify(
         e instanceof DOMException && e.name === "AbortError"
-          ? `打包已取消（數字為取消前已完成的部分，極快取消可能為 0）：已打包 ${doneCount}/${entries.length} 檔，快取保留可直接重試；「上次耗時」維持前一次完成的紀錄`
+          ? `打包已取消，不會下載 ZIP（數字為取消前已完成的部分，極快取消可能為 0）：已打包 ${doneCount}/${entries.length} 檔，快取保留可直接重試；「上次耗時」維持前一次完成的紀錄`
           : e instanceof Error
             ? e.message
             : "打包失敗",
@@ -1544,7 +1559,9 @@ function ExportTab({
             預估：共 {totalFrames} 格畫面要編碼{complexSources ? "，原圖平均偏大、畫面較複雜" : ""}，
             約 {estLowSec}–{estHighSec} 秒
             {calibratedMsPerFrame
-              ? `（已依這台裝置${complexSources ? "複雜圖" : "平塗圖"}上次實際耗時校準）`
+              ? borrowedCalibration
+                ? `（原圖大小接近平塗／複雜分界，借用這台裝置${complexSources ? "平塗圖" : "複雜圖"}校準，區間已加寬）`
+                : `（已依這台裝置${complexSources ? "複雜圖" : "平塗圖"}上次實際耗時校準）`
               : "（首次以桌面模擬加保守係數估計，真機可能更久；完成一次後會以實際耗時校準下次預估）"}
             。複雜度以原圖平均大小粗估、可能低估，預估僅供參考。
             產生中可隨時按「取消匯出」停止，已產生的部分會捨棄。

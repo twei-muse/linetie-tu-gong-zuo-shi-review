@@ -556,7 +556,11 @@ export async function headerDimensions(file: Blob): Promise<HeaderDimensions | n
  * ignored so the estimate falls back to the conservative first-run
  * band instead of producing a distorted prediction. */
 export const CALIBRATION_MIN_MS_PER_FRAME = 5;
-export const CALIBRATION_MAX_MS_PER_FRAME = 500;
+// Upper bound is generous (1s/frame) so a genuinely very slow device
+// still records its calibration instead of staying on the conservative
+// first-run band forever (W-LT11-02); anything beyond is treated as
+// tampered/corrupt and ignored.
+export const CALIBRATION_MAX_MS_PER_FRAME = 1000;
 export function parseCalibratedMsPerFrame(raw: string | null): number | null {
   if (raw === null || raw.trim() === "") return null;
   const value = Number(raw);
