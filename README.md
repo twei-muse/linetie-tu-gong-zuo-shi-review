@@ -7,7 +7,8 @@ Muse TypeScript 空間（ts-space）。製作 LINE 動態貼圖的完整工作�
 - 圖片上傳：檔案選擇、拖放、貼上三種方式；棋盤格／淺色／深色背景切換預覽透明背景與白邊，動畫即時預覽。
 - 生圖提示詞：單格與整組提示詞一鍵複製，貼給 AI 生圖工具逐張生成、角色保持一致。
 - 自動去背：生成提示詞要求純色背景，生成後前端自動去背成透明 PNG；既有格子可「一鍵去背全部」，單格有強度滑桿預覽與還原上一版（詳見文末「自動去背」章節）。
-- 參考照片自動生成：上傳參考照片後系統分析角色特徵，依每格台詞逐格自動生圖填回（詳見文末「參考照片自動生成」章節）。
+- 主要流程（助理生成）：在聊天把參考照片傳給助理，助理用參考圖逐格生成後直接填入工作室對應格子（詳見「主要流程（助理生成）」章節）；專案頁顯示已填／總格數與缺哪幾格。
+- 備用：空間內自動生成：上傳參考照片後系統分析角色特徵，依每格台詞逐格自動生圖填回（長相一致性較差，詳見「備用：空間內自動生成」章節）。
 - 真 APNG 匯出（瀏覽器端手寫編碼器，`client/src/apng.ts`）：貼圖 320×270 APNG、主圖 `main.png` 240×240 APNG、標籤圖 `tab.png` 96×74 PNG，ZIP 根目錄放 `main.png`、`tab.png`、`01.png`…兩位數編號，無子資料夾。
 - 規格把關：缺圖時列出缺的編號並擋下匯出；單檔超過 1MB 指出是哪一張；附 LINE 官方製作準則連結、AI 使用申報提醒與送審檢查清單。
 
@@ -42,7 +43,7 @@ bun run typecheck
 
 ## 使用方式
 
-在 Muse App 開啟「line貼圖工作室」空間：新增專案選張數（8／16／24），改台詞與角色設定，上傳參考照片自動生成（或複製整組生圖提示詞去生圖後逐格上傳圖片）、檢查文字、選動畫與格數／秒數／循環，全部完成後匯出 ZIP，到 LINE Creators Market 新增動態貼圖上傳送審（AI 使用要誠實申報）。
+在 Muse App 開啟「line貼圖工作室」空間：新增專案選張數（8／16／24），改台詞與角色設定，在聊天把參考照片傳給助理生成並填入（主要流程；備用為空間內上傳參考照片自動生成，或複製提示詞生圖後逐格上傳）、檢查文字、選動畫與格數／秒數／循環，全部完成後匯出 ZIP，到 LINE Creators Market 新增動態貼圖上傳送審（AI 使用要誠實申報）。
 
 ## 需要的設定與環境
 
@@ -58,50 +59,116 @@ bun run typecheck
 
 ## 未包含
 
-- `node_modules/`（可 `bun install` 重裝）、`app.db*`（空間資料庫，含使用者專案與上傳圖片，不推送）、`icon.webp`、`client/dist*`、`server/dist`、`.space-build*/`、`.harness/`、`audits/`、`.xmds-icon`、`*.tsbuildinfo*`。
+- `node_modules/`（可 `bun install` 重裝）、`app.db*`（空間資料庫，含使用者專案與上傳圖片，不推送）、`icon.webp`、`client/dist*`、`server/dist`、`.space-build*/`、`.harness/`、`audits/`、`.xmds-icon`、`*.tsbuildinfo*`、`blobs/`（使用者照片與生成圖，不推送）。
 
-## 執行環境補充（LT-13）
+## 主要流程（助理生成）
 
-`package.json` 中 `@hatch/space-sdk` 使用本機絕對路徑依賴 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，這是 Muse 平台提供的 SDK tarball，只存在於 Muse 主機上；在其他機器上 clone 此 repo 會因找不到該路徑而無法安裝。要移植到一般環境，需把 `@hatch/space-sdk` 換成公開 registry 版本（若有）或自行實作 `defineAction`／`ctx.db`／`ctx.blobs` 等 SDK 介面。其餘依賴（react、@tanstack/react-query、drizzle-orm、zod、tailwindcss）皆為 npm registry 公開版本。
+1. 在工作室建專案、定每格台詞與角色設定。
+2. 在聊天裡把參考照片傳給助理，並指定專案（可順便說要生成哪幾格）。
+3. 助理用參考圖逐格生成（長相以照片為準），生成後經既有 `uploadImage`
+   action 直接填入工作室對應格子；專案頁「助理生成（主要流程）」區
+   顯示目前已填／總格數與還缺哪幾格，方便對照。
+4. 回工作室逐格檢查文字與長相；背景未透明的用「一鍵去背全部」或
+   單格去背（可還原上一版），不滿意的格子在聊天請助理重生該格。
+5. 調動畫預覽，匯出 APNG／ZIP（主圖＋標籤圖）送審，AI 生成須申報。
 
-## 行為備註（W-LT2-01~07 修正）
+手動上傳（檔案選擇／拖放／貼上）保留，任何一格都可自己換圖。
 
-- 寫入權限：owner／edit 可寫，view 唯讀；無 viewer 的寫入一律拒絕（server action 逐一檢查）。唯讀者在權限載入完成前不會看到可寫入口，拖放／貼上同樣停用。
-- 刪除／減少張數時，blob 清理以 pending_blob_deletes 追蹤並有寬限期與引用再確認，避免刪到上傳中的圖片或留下未追蹤孤兒。
-- Migration 0003 為 stickers 加 FK 與 (project_id, slot) unique：每組重複 slot 保留 id 最大（最新）一列，phrase／expression／note 為空時從被丟棄舊列補回最新非空值；被丟棄列的 image_blob_key 先寫入 pending_blob_deletes 再清理。正式資料庫套用時為 0 專案、0 貼圖格，無資料被丟棄。
-- 版本衝突檢查為必填（expectedUpdatedAt），設定儲存成功後才提示已儲存；圖片上傳會解碼驗證實際尺寸；匯出逐張處理並支援取消。
+## 執行環境（LT-13）
 
-## 行為備註（W-LT3-01~05 修正）
+這是 Muse web artifact（TypeScript space），由 Muse runtime 建置與執行，
+不是可獨立 `bun install` 後直接跑的一般專案。`package.json` 中
+`@hatch/space-sdk` 使用本機絕對路徑依賴
+`file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，
+這是 Muse 平台提供的 SDK tarball，只存在於 Muse 主機上；
+在其他機器上 clone 此 repo 會因找不到該路徑而無法安裝。
+要移植到一般環境，需把 `@hatch/space-sdk` 換成公開 registry 版本（若有）
+或自行實作 `defineAction`／`ctx.db`／`ctx.blobs` 等 SDK 介面。
 
-- 清理：pending_blob_deletes 寬限期一分鐘；可寫身分讀取專案列表時也會觸發清理，不必等下一次寫入。刪除／減少／掃描的清理記錄失敗會明確拋錯（訊息註明主操作已完成與失敗的 key），不吞錯。上傳在 DB 切換後會再確認 blob 存在，缺失就重寫，避免清理競態造成懸空引用。
-- Migration：0003 修訂版合併策略擴及圖片／動畫／檢查清單（保留列無圖時採用舊列圖片與其動畫、檢查清單，被採用的 key 不排入清理）。正式庫套用舊版 0003 時為 0 專案、0 格，修訂版不重跑也無資料差異；0004 為新 migration，確保 pending 表與索引在任何 DB 都存在。
-- 圖片驗證限制：server 做結構驗證（PNG chunk CRC＋串流 inflate 上限、JPEG marker／熵編碼掃描、WebP RIFF／partition），不是完整像素解碼；client 上傳前先以 createImageBitmap 解碼，偽造檔頭的損壞圖會先在 client 被擋。交錯 PNG 以 Adam7 預期尺寸串流核對。
-- 匯出記憶體：匯出清單只保留檔名／規格／大小 metadata，不保留 blob；單檔下載與 ZIP 打包時逐檔即時重產，ZIP 以 Blob parts 組裝、CRC 串流分段計算，峰值約一張 APNG。24 張真機耗時未實測。
-- 唯讀介面：編輯器欄位在唯讀身分下停用，避免誤以為可編輯。
+其餘依賴（react、@tanstack/react-query、drizzle-orm、zod、tailwindcss）
+皆為 npm registry 公開版本。
 
-## 行為備註（W-LT4-01~05 修正）
+## 資料
 
-- 清理失敗訊息一致註明主操作已完成與待清理數量（不暴露 blob key、不拋原始 DB 錯誤）；待清理數量（cleanupPending）顯示在專案頁並自動重試，列表清理失敗不再無提示吞掉。清理刪除前檢查 blob 建立時間（最近一分鐘內重寫過就刷新記錄不刪）與引用再確認；上傳切換後再確認 blob 存在，head 查詢失敗會重試一次、仍無法確認就明確報錯而非誤判缺失重寫。競態窗口已縮小但無法完全消除（blob 刪除不在 DB 交易內）。
-- Migration：0003 修訂版採用舊圖時，動畫設定只在保留列仍為預設值時才採用（不覆蓋既有設定），檢查清單以 json_patch 合併（保留列優先）。新增 0005 冪等重建 stickers（FK＋(project_id, slot) unique＋pending 表／索引），未套用 0003 約束的環境也會修復；合併策略同 0003 修訂版。
-- 圖片驗證：client 上傳前先讀檔頭尺寸（PNG IHDR／JPEG SOF／WebP）擋超過 2500 萬像素，再解碼並比對檔頭與實際尺寸一致，ImageBitmap 用後 close。server PNG 驗證補 filter byte（0..4，含 Adam7 逐列）與 PLTE 完整性（長度、colorType 3 必須有 PLTE）；JPEG／WebP server 仍為結構驗證、非完整像素解碼（限制同 W-LT3 備註）。
-- 匯出：產物快取至 ZIP 下載後釋放，避免清單與打包各編碼一遍（取代 W-LT3「逐檔即時重產、峰值約一張 APNG」做法）；ZipBuilder parts 保留 entry blob 引用直到 finish（Blob 可能落盤），峰值約整組 ZIP 大小。快取未命中而重產時會再驗單檔 ≤1MB 並同步更新清單大小 metadata。24 張真機耗時未實測。
-- 唯讀（view/use）可以瀏覽與匯出下載（單檔 APNG／ZIP），不可新增、修改、刪除或上傳；寫入只允許 owner/edit，server 逐一檢查。
+專案與貼圖格存在 artifact 的 SQLite（`app.db`，由 runtime 管理），
+上傳圖片存在 blob storage，DB 只存 blob key。寫入權限：owner／edit 可寫，
+view 唯讀（server action 逐一檢查 `ctx.viewer`）。
 
-## 行為備註（W-LT5-01~04 修正）
+## Migration 0003 保留策略（W-LT2-02）
 
-- 清理雙失敗訊息不暴露 blob key，註明主操作已完成與待清理數量。
-- JPEG 檔頭以分段 slice 掃描找 SOF（大 EXIF 不跳過像素預檢）；EXIF 旋轉寬高互換視為一致，不誤拒。
-- Migration 0006 修復非法 JSON 的 checks／submission；0003／0005 合併加 json_valid 守衛，非法 JSON 不使 migration 失敗。
-- 匯出快取單檔下載後釋放該檔、清單 stale 時整組失效；24 張真機記憶體耗時未實測。
+0003 為 stickers 加上 FK 與 (project_id, slot) unique。套用前請先確認既有
+資料沒有重複 slot 或孤兒專案列；若有，策略如下且不靜默遺失：
 
-## 行為備註（W-LT6-01~04 修正）
+- 每組重複 (project_id, slot) 保留 id 最大（最新）的一列；
+  其 phrase／expression／note 若為空，會從被丟棄的舊列補回最新非空值。
+- 被丟棄列（重複舊列與孤兒專案列）的 image_blob_key 會先寫入
+  pending_blob_deletes，之後由寫入操作觸發清理（刪除前會再確認沒有
+  sticker 引用該 key，並有兩分鐘寬限期避免刪到上傳中的圖片）。
+- 正式資料庫套用 0003 時為 0 專案、0 貼圖格，無資料被丟棄。
 
-- EXIF 旋轉 JPEG：client 解碼尺寸與 SOF 寬高互換時，server 同步放行互換並儲存旋轉後的顯示尺寸，UI 標示、預覽與匯出一致；PNG／WebP 仍須與檔頭尺寸完全一致。
-- checks／submission 守衛：合法 JSON 但非物件（數字／字串／陣列）一律以 json_type = 'object' 守衛處理——列表聚合只計字面 true、解析失敗回預設值、0003／0005 合併的 json_patch 兩側都守衛，新 migration 0007 把既有非物件或非法 JSON 列修復為 '{}'。
-- JPEG 分段掃描（client 檔頭預檢與 server 尺寸／結構驗證一致）：處理 marker 前的填充 0xFF、跳過無長度欄位的 standalone marker（TEM／RSTn／SOI），段數上限由 64 提高為 4096 段（offset 必然前進，仍保留合理防護）。
-- 匯出快取取捨：單檔下載與 ZIP 打包中途都不釋放快取，ZIP 下載完成、清單 stale、重新產生清單或離開匯出分頁時才整組釋放（取代 W-LT5「單檔下載後釋放該檔」做法）。好處是單檔下載後再下載 ZIP（或打包取消後重試）不需重產任何一檔；代價是快取在 ZIP 下載前保留約整組 ZIP 大小的 blob（Blob 可能落盤）。24 張真機記憶體耗時未實測。
+## W-LT3 行為備註
 
-## 行為備註（W-LT7-01~04 修正）
+- 清理：pending_blob_deletes 寬限期一分鐘；可寫身分讀取專案列表時也會
+  觸發清理，不必等下一次寫入。刪除／減少／掃描的清理記錄失敗會明確
+  拋錯（訊息註明主操作已完成與失敗的 key），不吞錯。上傳在 DB 切換後
+  會再確認 blob 存在，缺失就重寫，避免清理競態造成懸空引用。
+- Migration：0003 修訂版合併策略擴及圖片／動畫／檢查清單（保留列無圖
+  時採用舊列圖片與其動畫、檢查清單，被採用的 key 不排入清理）。
+  正式庫套用舊版 0003 時為 0 專案、0 格，修訂版不重跑也無資料差異；
+  0004 為新 migration，確保 pending 表與索引在任何 DB 都存在。
+- 圖片驗證限制：server 做結構驗證（PNG chunk CRC＋串流 inflate 上限、
+  JPEG marker／熵編碼掃描、WebP RIFF／partition），不是完整像素解碼；
+  client 上傳前先以 createImageBitmap 解碼，偽造檔頭的損壞圖會先在
+  client 被擋。交錯 PNG 以 Adam7 預期尺寸串流核對。
+- 匯出記憶體：匯出清單只保留檔名／規格／大小 metadata，不保留 blob；
+  單檔下載與 ZIP 打包時逐檔即時重產，ZIP 以 Blob parts 組裝、CRC
+  串流分段計算，峰值約一張 APNG。24 張真機耗時未實測。
+
+## W-LT4 行為備註
+
+- 唯讀（view/use）可以瀏覽與匯出下載（單檔 APNG／ZIP），不可新增、
+  修改、刪除或上傳；寫入只允許 owner/edit，server 逐一檢查。
+- 清理失敗訊息註明主操作已完成與待清理數量；待清理數量會顯示在
+  專案頁並自動重試。清理刪除前檢查 blob 建立時間與引用狀態，
+  上傳切換後再確認 blob 存在，競態窗口已縮小但無法完全消除
+  （blob 刪除不在 DB 交易內）。
+- Migration 0005 為冪等重建，未套用 0003 FK/unique 的環境也會修復；
+  採用舊圖時動畫設定只在保留列仍為預設值時才採用，檢查清單以
+  json_patch 合併（保留列優先）。
+- 匯出產物快取至 ZIP 下載後釋放，避免清單與打包各編碼一遍；
+  ZipBuilder parts 保留 entry blob 引用直到 finish（Blob 可能落盤），
+  峰值約整組 ZIP 大小。24 張真機耗時未實測。
+
+## W-LT5 行為備註
+
+- 清理雙失敗訊息不暴露 blob key，註明主操作已完成與待清理。
+- JPEG 檔頭以分段 slice 掃描找 SOF（大 EXIF 不跳過像素預檢）；
+  EXIF 旋轉寬高互換視為一致。
+- Migration 0006 修復非法 JSON 的 checks/submission；0003/0005 合併
+  加 json_valid 守衛。
+- 匯出快取單檔下載後釋放該檔、清單 stale 時整組失效；24 張真機
+  記憶體耗時未實測。（快取釋放時機已由 W-LT6-04 調整，見下。）
+
+## W-LT6 行為備註
+
+- EXIF 旋轉 JPEG：client 解碼尺寸與 SOF 寬高互換時，server 同步
+  放行互換並儲存旋轉後的顯示尺寸，UI 標示、預覽與匯出一致；
+  PNG/WebP 仍須與檔頭尺寸完全一致。
+- checks/submission 守衛：合法 JSON 但非物件（數字／字串／陣列）
+  一律以 json_type = 'object' 守衛處理——列表聚合只計字面 true、
+  解析失敗回預設值、0003/0005 合併的 json_patch 兩側都守衛，
+  新 migration 0007 把既有非物件或非法 JSON 列修復為 '{}'。
+- JPEG 分段掃描（client 檔頭預檢與 server 尺寸／結構驗證一致）：
+  處理 marker 前的填充 0xFF、跳過無長度欄位的 standalone marker
+  （TEM/RSTn/SOI），段數上限由 64 提高為 4096 段（offset 必然
+  前進，仍保留合理防護）。
+- 匯出快取取捨：單檔下載與 ZIP 打包中途都不釋放快取，ZIP 下載
+  完成、清單 stale、重新產生清單或離開匯出分頁時才整組釋放。
+  好處是單檔下載後再下載 ZIP（或打包取消後重試）不需重產任何
+  一檔；代價是快取在 ZIP 下載前保留約整組 ZIP 大小的 blob
+  （Blob 可能落盤）。24 張真機記憶體耗時未實測。
+
+## W-LT7 行為備註
 
 - 寬高互換放行只限 JPEG，client 與 server 一致：client 以 magic
   bytes 嗅探實際格式（不看宣告的 MIME），只有真 JPEG 可互換，
@@ -126,7 +193,7 @@ bun run typecheck
   耗時與記憶體仍未實測；快取保留量等於整組產出大小，ZIP 下載
   後即釋放。
 
-## 行為備註（W-LT8-01~04 修正）
+## W-LT8 行為備註
 
 - 模擬數字僅供量級參考：W-LT7 的桌面 PIL 模擬與真機差距未量化，
   影響因素包含瀏覽器 canvas PNG 編碼器實作、手機 CPU 速度與
@@ -150,7 +217,7 @@ bun run typecheck
   已產生的部分快取捨棄，不會混入之後的 ZIP；打包 ZIP 中途
   取消則保留快取，重試不需重產。
 
-## 行為備註（W-LT9-01~04 修正）
+## W-LT9 行為備註
 
 - 預估校準：首次預估在桌面模擬量級上加保守係數（每格畫面
   平塗 20–90ms、複雜 45–135ms），降低真機首次低估的機會；
@@ -223,22 +290,23 @@ bun run typecheck
 - 未知欄位不清理確認：長期僅微增該列體積、無功能影響，
   邊界與取捨見 W-LT11，維持不做全表清理、存檔時移除。
 
-## 參考照片自動生成
+## 備用：空間內自動生成（非主要流程）
 
-流程：專案「貼圖格」分頁上方上傳參考照片（檔案選擇／拖放／貼上，
-PNG/JPG/WebP、12MB 內）→ 系統以視覺模型分析角色特徵並填入
-可編輯的「角色特徵描述」→ 按「自動生成全部」依每格台詞／
-表情逐格生圖填回（可選略過已有圖片或覆蓋全部，顯示進度、
-可取消，失敗逐格列明可重試）→ 單格不滿意或錯字時在該格
-編輯視窗按「重新生成這一格」→ 檢查文字後照常匯出 APNG/ZIP。
+專案頁「備用：空間內自動生成」摺疊區保留原流程：上傳參考照片
+（檔案選擇／拖放／貼上，PNG/JPG/WebP、12MB 內）→ 系統以視覺
+模型分析角色特徵並填入可編輯的「角色特徵描述」→ 按「備用自動
+生成全部」依每格台詞／表情逐格生圖填回（可選略過已有圖片或
+覆蓋全部，顯示進度、可取消，失敗逐格列明可重試）→ 單格編輯
+視窗的「備用：空間內生成／重新生成」同理。生圖提示詞分頁也是
+備用工具（自己拿去生圖時用）。
 
-限制（重要）：平台圖片生成只接受文字 prompt、沒有參考圖
-輸入，所以是「照片 → 特徵描述 → 生圖」，不是原圖直接複製
-或換裝；長相盡量接近但不保證與照片完全一致，角色一致性
-靠描述錨定。生成圖文字可能有錯字、背景可能非透明（匯出
-時以原圖構圖縮放，透明背景建議檢查後必要時手動換圖）。
-每格生成約需數十秒，24 格請預留時間並可隨時取消（進行中
-的那格完成後停止）。手動上傳與提示詞複製流程保留不變。
+限制（重要）：空間內的平台圖片生成只接受文字 prompt、沒有
+參考圖輸入，吃不到參考照片本身，所以是「照片 → 特徵描述 →
+生圖」，每格照描述重新畫，長相可能各格不一致（實測 8 張貓
+長得不一樣）。因此主要流程改為聊天傳照片給助理、用參考圖
+生成後填入（見上）；備用生成只在不想等助理時用。
+生成圖文字可能有錯字，請逐格檢查。每格生成約需數十秒，
+24 格請預留時間並可隨時取消（進行中的那格完成後停止）。
 
 AI 申報：自動生成的貼圖送審時，須在 LINE Creators Market
 誠實申報 AI 使用（送審檢查清單已有此項）。
@@ -257,7 +325,8 @@ AI 申報：自動生成的貼圖送審時，須在 LINE Creators Market
 
 ## 自動去背
 
-生圖模型不支援透明背景，生成出來是整張有底色的圖。流程改為：
+生圖模型不支援透明背景，生成出來是整張有底色的圖（助理填入的圖
+若帶純色背景，同樣用下方一鍵／單格去背處理）。備用生成流程為：
 生成提示詞要求單一純色背景（純洋紅 #FF00FF，角色描述含粉紅／
 洋紅色時依序改純綠、純藍、純黃避開同色），無漸層、無陰影、
 無場景，角色與文字完整在畫面內不貼邊，且角色／文字不用該

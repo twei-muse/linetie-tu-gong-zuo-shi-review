@@ -352,8 +352,9 @@ export function App() {
               <p className="text-5xl" aria-hidden="true">💬</p>
               <h1 className="mt-4 text-2xl font-black">做一組會動的 LINE 貼圖</h1>
               <p className="mx-auto mt-2 max-w-md text-[var(--dim)]">
-                先定台詞和角色設定，一句一張生圖上傳，逐張檢查文字，再用程式做成 APNG
-                動畫，最後補主圖、標籤圖打包 ZIP 送審。
+                先定台詞和角色設定，在聊天裡把參考照片傳給助理，助理用參考圖生成後
+                直接填入各格；你逐張檢查文字、去背，再做成 APNG 動畫，
+                最後補主圖、標籤圖打包 ZIP 送審。
               </p>
               <button
                 type="button"
@@ -412,8 +413,8 @@ export function App() {
                 </div>
                 <ol className="mt-4 hidden flex-wrap gap-x-4 gap-y-1 text-sm text-[var(--dim)] md:flex">
                   <li>1 定台詞與角色</li>
-                  <li>2 一句一張生圖、檢查文字</li>
-                  <li>3 做 APNG 動畫</li>
+                  <li>2 聊天傳參考照片給助理，助理生成填入各格</li>
+                  <li>3 檢查文字、去背、做 APNG 動畫</li>
                   <li>4 主圖＋標籤圖打包 ZIP 送審（AI 使用要申報）</li>
                 </ol>
               </header>
@@ -810,7 +811,7 @@ function ReferencePanel({
       invalidate();
       notify(
         result.analyzed
-          ? "參考照片已上傳，角色特徵分析完成，可以自動生成了"
+          ? "參考照片已上傳，角色特徵分析完成，可以備用生成了（主要流程請在聊天傳照片給助理）"
           : project.referenceDescription.trim()
             ? "參考照片已上傳，但這次分析失敗，沿用舊的角色描述（下方可修改）"
             : "參考照片已上傳，但角色分析失敗，請在下方手動填角色描述後再生成",
@@ -842,7 +843,7 @@ function ReferencePanel({
   const removeBackgroundAll = async () => {
     const targets = stickers.filter((st) => st.imageUrl);
     if (targets.length === 0) {
-      notify("還沒有圖片可以去背，先生成或上傳圖片");
+      notify("還沒有圖片可以去背，先等助理填入或手動上傳圖片");
       return;
     }
     bgCancelRef.current = false;
@@ -935,10 +936,10 @@ function ReferencePanel({
       : "，已自動去背成透明背景";
     notify(
       cancelRef.current
-        ? `自動生成已取消：完成 ${succeeded} 格${failed.length ? `、失敗 ${failed.length} 格（下方可重試）` : ""}${succeeded ? bgNote : ""}，進行中的那格若已完成會保留`
+        ? `備用生成已取消：完成 ${succeeded} 格${failed.length ? `、失敗 ${failed.length} 格（下方可重試）` : ""}${succeeded ? bgNote : ""}，進行中的那格若已完成會保留`
         : failed.length
-          ? `自動生成完成 ${succeeded} 格，失敗 ${failed.length} 格（下方可逐格重試）${succeeded ? bgNote : ""}`
-          : `自動生成完成 ${succeeded} 格${bgNote}，記得逐格檢查文字正確再匯出`,
+          ? `備用生成完成 ${succeeded} 格，失敗 ${failed.length} 格（下方可逐格重試）${succeeded ? bgNote : ""}`
+          : `備用生成完成 ${succeeded} 格${bgNote}，記得逐格檢查文字正確再匯出`,
     );
   };
 
@@ -963,36 +964,65 @@ function ReferencePanel({
 
   const canGenerate =
     canWrite && (project.referenceDescription.trim() !== "" || project.character.trim() !== "");
+  const [backupOpen, setBackupOpen] = useState(false);
+  const filledCount = stickers.filter((st) => st.imageUrl).length;
+  const missingSlots = stickers.filter((st) => !st.imageUrl).map((st) => st.slot);
 
   return (
     <section
-      aria-label="參考照片與自動生成"
+      aria-label="助理生成與去背"
       className="mb-4 rounded-3xl bg-[var(--surface)] p-4 shadow-sm"
-      onDragOver={(e: DragEvent) => e.preventDefault()}
-      onDrop={(e: DragEvent) => {
-        e.preventDefault();
-        const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith("image/"));
-        if (file) void handleReferenceFile(file);
-      }}
-      onPaste={(e) => {
-        const file = Array.from(e.clipboardData.files).find((f) =>
-          f.type.startsWith("image/"),
-        );
-        if (file) {
-          e.preventDefault();
-          void handleReferenceFile(file);
-        }
-      }}
     >
-      <h2 className="font-black">參考照片 → 自動生成貼圖</h2>
-      <p className="mt-1 text-sm text-[var(--dim)]">
-        上傳角色參考照片，系統會分析角色特徵，再依每格台詞逐格生圖填回。
-        生圖以特徵描述為準、不是原圖直接複製，長相盡量接近但不保證與照片完全一致；
-        文字可能有錯字，生成後請逐格人工檢查，不滿意的單格重新生成。
-        生成時會要求單一純色背景，生成後自動去背成透明（棋盤格預覽看得出透明）；
-        毛邊、淺色毛或文字貼邊可能留一點殘邊，去背前的版本會保留、可還原。
-        上傳的參考照片會送交平台視覺模型分析角色特徵；AI 生成的貼圖送審時需申報 AI 使用。
+      <h2 className="font-black">助理生成（主要流程）</h2>
+      <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm leading-relaxed">
+        <li>
+          在聊天裡把參考照片傳給助理，並指定專案「
+          <span className="font-black">{project.title}</span>」（可順便說要生成哪幾格）。
+        </li>
+        <li>助理用參考圖逐格生成，長相以照片為準，生成後直接填入下方對應格子。</li>
+        <li>
+          回來這裡逐格檢查文字與長相；背景還沒透明的用下方「一鍵去背全部」或單格去背，
+          不滿意的格子在聊天裡請助理重生該格，再調動畫、匯出 ZIP 送審（AI 生成需申報）。
+        </li>
+      </ol>
+      <p className="mt-3 text-sm font-bold" role="status">
+        目前已填 {filledCount}/{stickers.length} 格
+        {missingSlots.length > 0
+          ? `，還缺第 ${missingSlots.join("、")} 格`
+          : "，全部格子都有圖了"}
+        。
       </p>
+      <details
+        className="mt-4 rounded-2xl bg-[var(--bg)] p-3"
+        open={backupOpen || generating !== null || failures.length > 0}
+        onToggle={(e) => setBackupOpen(e.currentTarget.open)}
+        onDragOver={(e: DragEvent) => e.preventDefault()}
+        onDrop={(e: DragEvent) => {
+          e.preventDefault();
+          const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith("image/"));
+          if (file) void handleReferenceFile(file);
+        }}
+        onPaste={(e) => {
+          const file = Array.from(e.clipboardData.files).find((f) =>
+            f.type.startsWith("image/"),
+          );
+          if (file) {
+            e.preventDefault();
+            void handleReferenceFile(file);
+          }
+        }}
+      >
+        <summary className="cursor-pointer font-black">
+          備用：空間內自動生成（吃不到參考照片，長相可能不一致）
+        </summary>
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          這是備用流程，不是主要流程。空間內的生圖只能吃文字描述、吃不到參考照片本身：
+          上傳的照片只會被分析成角色特徵描述，每格再照描述重新畫，
+          所以各格長相可能不一致。想要長相以照片為準，請走上方「助理生成」。
+          備用生成時會要求單一純色背景，生成後自動去背成透明；
+          文字可能有錯字，生成後請逐格人工檢查。
+          上傳的參考照片會送交平台視覺模型分析角色特徵；AI 生成的貼圖送審時需申報 AI 使用。
+        </p>
       <div className="mt-3 flex flex-wrap items-start gap-4">
         <div className="w-36 shrink-0">
           {project.referenceUrl ? (
@@ -1051,7 +1081,7 @@ function ReferencePanel({
         </div>
         <div className="min-w-0 flex-1">
           <label className={labelClass} htmlFor="reference-description">
-            角色特徵描述（自動分析，可修改）
+            角色特徵描述（備用生成用，自動分析，可修改）
           </label>
           <textarea
             {...FIELDS.updateReferenceDescription.description}
@@ -1117,7 +1147,7 @@ function ReferencePanel({
             >
               {generating
                 ? `生成中 ${generating.done}/${generating.total}（第 ${generating.slot} 格）…`
-                : "✨ 自動生成全部"}
+                : "✨ 備用自動生成全部"}
             </button>
             {generating && (
               <button
@@ -1147,7 +1177,7 @@ function ReferencePanel({
           )}
           {!canGenerate && canWrite && (
             <p className="mt-2 text-sm font-bold text-[var(--dim)]">
-              先上傳參考照片，或在「專案設定」填角色設定，才能自動生成。
+              先上傳參考照片，或在「專案設定」填角色設定，才能備用生成。
             </p>
           )}
           {generating && (
@@ -1190,6 +1220,7 @@ function ReferencePanel({
           )}
         </div>
       </div>
+      </details>
       <div className="mt-4 border-t border-[var(--border)] pt-3">
         <div className="flex flex-wrap items-center gap-3">
           <h3 className="font-black">自動去背</h3>
@@ -1737,8 +1768,8 @@ function StickerEditor({
                     invalidate();
                     notify(
                       removedOk
-                        ? `第 ${sticker.slot} 格已自動生成並去背成透明，記得檢查文字正確`
-                        : `第 ${sticker.slot} 格已自動生成，但去背未成功、保留原圖，可用下方去背調整強度重試`,
+                        ? `第 ${sticker.slot} 格已備用生成並去背成透明，記得檢查文字正確`
+                        : `第 ${sticker.slot} 格已備用生成，但去背未成功、保留原圖，可用下方去背調整強度重試`,
                     );
                   })
                   .catch((error: unknown) =>
@@ -1746,9 +1777,9 @@ function StickerEditor({
                   )
                   .finally(() => setGenerating(false));
               }}
-              className="rounded-xl bg-[var(--text)] px-4 py-2 font-black text-[var(--bg)] disabled:opacity-40"
+              className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black text-[var(--dim)] disabled:opacity-40"
             >
-              {generating ? "生成中…" : sticker.imageUrl ? "✨ 重新生成這一格" : "✨ 自動生成這一格"}
+              {generating ? "生成中…" : sticker.imageUrl ? "✨ 備用：空間內重新生成" : "✨ 備用：空間內生成這一格"}
             </button>
             {sticker.imageUrl && (
               <>
@@ -1761,6 +1792,10 @@ function StickerEditor({
               </>
             )}
           </div>
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            主要流程：在聊天傳參考照片給助理並指定專案與格號，助理用參考圖生成後填入這一格。
+            「備用：空間內生成」只吃文字描述、吃不到參考照片，長相可能與其他格不一致。
+          </p>
         </div>
 
         {/* Background removal */}
@@ -1957,7 +1992,8 @@ function PromptTab({
     <section aria-label="生圖提示詞">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-[var(--dim)]">
-          依角色設定、畫風與每格台詞自動組好，一句一張生圖，逐張檢查文字正確、角色一致。
+          備用工具：主要流程是在聊天傳參考照片給助理生成填入；這裡的提示詞是給你自己拿去生圖時用的，
+          依角色設定、畫風與每格台詞自動組好，一句一張，逐張檢查文字正確、角色一致。
         </p>
         <button type="button" onClick={() => void copy(all, "整組提示詞已複製")} className="rounded-xl bg-[var(--accent)] px-4 py-2 font-black text-[var(--on-accent)]">
           複製整組提示詞
