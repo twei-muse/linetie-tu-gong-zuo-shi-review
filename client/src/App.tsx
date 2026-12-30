@@ -1178,6 +1178,13 @@ function ExportTab({
   // in the UI so a real-device smoke test can record the true number
   // instead of relying on the desktop simulation in the README.
   const [lastRun, setLastRun] = useState<{ label: string; seconds: number } | null>(null);
+  // W-LT9-01: per-device calibration from the last completed generate
+  // run (ms per encoded frame), persisted so the next estimate uses
+  // this device's real speed instead of the desktop simulation.
+  const [calibratedMsPerFrame, setCalibratedMsPerFrame] = useState<number | null>(() => {
+    const saved = Number(localStorage.getItem("sticker-export-ms-per-frame"));
+    return Number.isFinite(saved) && saved >= 1 && saved <= 1000 ? saved : null;
+  });
   const [progress, setProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   // Generated blobs are cached until the ZIP download finishes (or the
@@ -1211,10 +1218,13 @@ function ExportTab({
   }, [stale]);
   useEffect(() => () => blobCacheRef.current.clear(), []);
   const oversize = (entries ?? []).filter((e) => e.size > ONE_MB);
-  // W-LT8-04: pre-generation estimate from total frame count and source
-  // complexity. Per-frame range brackets the desktop simulation
-  // (roughly 20-60ms/frame) with headroom for slower phones; it is an
-  // order-of-magnitude hint, not a promise (see README W-LT8-01).
+  // W-LT8-04/W-LT9-01/W-LT9-02: pre-generation estimate from total
+  // frame count and a source-complexity proxy (average source size,
+  // which can underestimate busy artwork). The first-run band carries
+  // a conservative factor over the desktop simulation (roughly
+  // 20-60ms/frame) so a slower phone is less likely to exceed it;
+  // after a completed run on this device the band is calibrated from
+  // the actual elapsed time. Either way it is a reference hint only.
   const totalFrames =
     (mainSticker?.frames ?? 0) + stickers.reduce((sum, s) => sum + s.frames, 0);
   const sizedStickers = stickers.filter((s) => s.imageSize);
@@ -1222,8 +1232,12 @@ function ExportTab({
     ? sizedStickers.reduce((sum, s) => sum + (s.imageSize ?? 0), 0) / sizedStickers.length
     : 0;
   const complexSources = avgSourceBytes > 512 * 1024;
-  const estLowSec = Math.max(1, Math.round((totalFrames * (complexSources ? 35 : 15)) / 1000));
-  const estHighSec = Math.max(estLowSec + 1, Math.round((totalFrames * (complexSources ? 90 : 60)) / 1000));
+  const estLowSec = calibratedMsPerFrame
+    ? Math.max(1, Math.round((totalFrames * calibratedMsPerFrame * 0.7) / 1000))
+    : Math.max(1, Math.round((totalFrames * (complexSources ? 45 : 20)) / 1000));
+  const estHighSec = calibratedMsPerFrame
+    ? Math.max(estLowSec + 1, Math.round((totalFrames * calibratedMsPerFrame * 1.5) / 1000))
+    : Math.max(estLowSec + 1, Math.round((totalFrames * (complexSources ? 135 : 90)) / 1000));
   const highFrameStickers = stickers.filter((s) => s.frames >= 16);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
 
@@ -1248,6 +1262,8 @@ function ExportTab({
     };
     const total = stickers.length + 2;
     let done = 0;
+    // Frames actually encoded, for the cancel message (W-LT9-03).
+    let framesDone = 0;
     const tick = (label: string) => {
       done += 1;
       setProgress({ done, total, label });
@@ -1265,6 +1281,7 @@ function ExportTab({
         kind: "main",
         slot: mainSticker.slot,
       });
+      framesDone += mainSticker.frames;
       tick("main.png 完成");
       labeling("tab.png");
       out.push({
@@ -1289,12 +1306,20 @@ function ExportTab({
           kind: "sticker",
           slot: s.slot,
         });
+        framesDone += s.frames;
         tick(`${String(s.slot).padStart(2, "0")}.png 完成`);
       }
       setEntries(out);
       setGeneratedSignature(signature);
       const seconds = (performance.now() - startedAt) / 1000;
       setLastRun({ label: "產生匯出清單", seconds });
+      if (totalFrames > 0) {
+        const msPerFrame = (seconds * 1000) / totalFrames;
+        if (msPerFrame >= 1 && msPerFrame <= 1000) {
+          setCalibratedMsPerFrame(msPerFrame);
+          localStorage.setItem("sticker-export-ms-per-frame", String(msPerFrame));
+        }
+      }
       const over = out.filter((e) => e.size > ONE_MB);
       notify(
         over.length > 0
@@ -1308,7 +1333,10 @@ function ExportTab({
       // settings are reverted to match the old list again.
       blobCacheRef.current.clear();
       if (e instanceof DOMException && e.name === "AbortError") {
-        notify("匯出已取消，清單未更新，已產生的部分已捨棄");
+        const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+        notify(
+          `匯出已取消：已產生 ${done}/${total} 檔（${framesDone} 格畫面，耗時 ${elapsed} 秒）已捨棄，清單未更新；「上次耗時」維持前一次完成的紀錄`,
+        );
       } else {
         notify(e instanceof Error ? e.message : "匯出產生失敗");
       }
@@ -1358,7 +1386,13 @@ function ExportTab({
       // finishes, when the list goes stale, or on unmount.
       notify(`${entry.name} 已下載（${formatBytes(blob.size)}）`);
     } catch (e) {
-      notify(e instanceof Error ? e.message : "下載失敗");
+      notify(
+        e instanceof DOMException && e.name === "AbortError"
+          ? `${entry.name} 下載已取消`
+          : e instanceof Error
+            ? e.message
+            : "下載失敗",
+      );
     } finally {
       setGenerating(false);
       abortRef.current = null;
@@ -1371,9 +1405,9 @@ function ExportTab({
     abortRef.current = controller;
     setGenerating(true);
     const startedAt = performance.now();
+    let doneCount = 0;
     try {
       const builder = new ZipBuilder();
-      let doneCount = 0;
       for (const entry of entries) {
         setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name}` });
         const blob = await regenerate(entry, controller.signal);
@@ -1392,7 +1426,7 @@ function ExportTab({
     } catch (e) {
       notify(
         e instanceof DOMException && e.name === "AbortError"
-          ? "打包已取消"
+          ? `打包已取消：已打包 ${doneCount}/${entries.length} 檔，快取保留可直接重試；「上次耗時」維持前一次完成的紀錄`
           : e instanceof Error
             ? e.message
             : "打包失敗",
@@ -1497,7 +1531,11 @@ function ExportTab({
         {missing.length === 0 && (
           <p className="mt-2 text-sm text-[var(--dim)]">
             預估：共 {totalFrames} 格畫面要編碼{complexSources ? "，原圖平均偏大、畫面較複雜" : ""}，
-            依裝置速度約 {estLowSec}–{estHighSec} 秒（桌面模擬的量級，手機可能更久）。
+            約 {estLowSec}–{estHighSec} 秒
+            {calibratedMsPerFrame
+              ? "（已依這台裝置上次實際耗時校準）"
+              : "（首次以桌面模擬加保守係數估計，真機可能更久；完成一次後會以實際耗時校準下次預估）"}
+            。複雜度以原圖平均大小粗估、可能低估，預估僅供參考。
             產生中可隨時按「取消匯出」停止，已產生的部分會捨棄。
             {highFrameStickers.length > 0 &&
               `第 ${highFrameStickers.map((s) => s.slot).join("、")} 格格數偏高（≥16 格），單檔容易超過 1MB，產生後會逐檔標示。`}
@@ -1505,7 +1543,7 @@ function ExportTab({
         )}
         {lastRun && (
           <p className="mt-2 text-sm font-bold text-[var(--dim)]" role="status">
-            上次{lastRun.label}實際耗時 {lastRun.seconds.toFixed(1)} 秒（這台裝置的真實數字）
+            上次完成{lastRun.label}實際耗時 {lastRun.seconds.toFixed(1)} 秒（這台裝置的真實數字；取消不會更新這個數字）
           </p>
         )}
         <div className="mt-3 flex flex-wrap gap-2">
