@@ -71,15 +71,42 @@ function buildPrompt(project: ProjectDetail, sticker: Sticker): string {
 
 function animStyle(sticker: Sticker, playing: boolean): CSSProperties {
   const k = sticker.intensity / 5;
+  // LT-04: shrink the preview box by the same worst-case motion extents
+  // the exporter reserves, so intensity 10 never clips in preview either.
+  let widthFactor = 1;
+  let heightFactor = 1;
+  switch (sticker.animType) {
+    case "bounce":
+      heightFactor = 1 + (16 * k) / 270;
+      break;
+    case "slide":
+      widthFactor = 1 + (40 * k) / 320;
+      break;
+    case "pulse":
+      widthFactor = heightFactor = 1 + 0.07 * k;
+      break;
+    case "sway":
+      widthFactor = heightFactor = 1 + 0.1 * k;
+      break;
+    case "spin":
+      widthFactor = heightFactor = 1 + 0.25 * k;
+      break;
+  }
+  const scaleTo = 1 + (sticker.animType === "spin" ? 0.03 : 0.07) * k;
   return {
     animationName: `sticker-${sticker.animType}`,
     animationDuration: `${sticker.seconds}s`,
-    animationTimingFunction: "ease-in-out",
-    animationIterationCount: "infinite",
-    ["--amp" as string]: `${Math.round(14 * k)}px`,
-    ["--deg" as string]: `${(sticker.animType === "spin" ? 14 : 6) * k}deg`,
-    ["--scale-to" as string]: `${1 + 0.08 * k}`,
+    animationTimingFunction: "linear",
+    // LT-08: finite loops exactly like the exported APNG, then rest at t=0.
+    animationIterationCount: sticker.loops,
+    ["--amp-x" as string]: `${6.25 * k}cqw`,
+    ["--amp-y" as string]: `${(sticker.animType === "spin" ? 1.875 : 5) * k}cqw`,
+    ["--deg" as string]: `${(sticker.animType === "spin" ? 16 : 7) * k}deg`,
+    ["--scale-to" as string]: `${scaleTo}`,
+    ["--scale-from" as string]: `${2 - scaleTo}`,
     animationPlayState: playing ? "running" : "paused",
+    maxWidth: `${84 / widthFactor}%`,
+    maxHeight: `${86 / heightFactor}%`,
   } as CSSProperties;
 }
 
@@ -109,6 +136,10 @@ async function fileToUpload(file: File) {
       URL.revokeObjectURL(url);
     }
   }
+  if (!width || !height) throw new Error("無法讀取圖片尺寸，檔案可能已損壞");
+  if (width * height > 25_000_000) {
+    throw new Error(`圖片 ${width}×${height} 像素太大（上限 2500 萬像素），請縮小後再上傳`);
+  }
   const { dataBase64 } = await fileToBase64(file);
   return { dataBase64, width, height };
 }
@@ -127,6 +158,7 @@ export function App() {
 
   const projectsQuery = useQuery({ queryKey: ["projects"], queryFn: () => api.listProjects({}) });
   const projects = projectsQuery.data?.projects ?? [];
+  const canWrite = projectsQuery.data?.canWrite ?? true;
   const activeId = selectedId && projects.some((p) => p.id === selectedId) ? selectedId : (projects[0]?.id ?? null);
 
   const detailQuery = useQuery({
@@ -205,6 +237,7 @@ export function App() {
       mainSlot: patch.mainSlot !== undefined ? patch.mainSlot : project.mainSlot,
       tabSlot: patch.tabSlot !== undefined ? patch.tabSlot : project.tabSlot,
       submission: patch.submission ?? project.submission,
+      expectedUpdatedAt: project.updatedAt,
     });
   };
 
@@ -223,6 +256,7 @@ export function App() {
         {/* Desktop project rail */}
         <aside className="sticky top-3 hidden h-fit w-64 shrink-0 lg:block" aria-label="專案列表">
           <ProjectRail
+            canWrite={canWrite}
             projects={projects}
             activeId={activeId}
             onSelect={(id) => {
@@ -256,7 +290,8 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowCreate(true)}
-              className="shrink-0 rounded-xl bg-[var(--accent)] px-4 py-2 font-bold text-[var(--on-accent)]"
+              disabled={!canWrite}
+              className="shrink-0 rounded-xl bg-[var(--accent)] px-4 py-2 font-bold text-[var(--on-accent)] disabled:opacity-50"
             >
               ＋ 新專案
             </button>
@@ -278,10 +313,16 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setShowCreate(true)}
-                className="mt-6 rounded-2xl bg-[var(--accent)] px-6 py-3 text-lg font-black text-[var(--on-accent)]"
+                disabled={!canWrite}
+                className="mt-6 rounded-2xl bg-[var(--accent)] px-6 py-3 text-lg font-black text-[var(--on-accent)] disabled:opacity-50"
               >
                 建立第一個專案
               </button>
+              {!canWrite && (
+                <p className="mt-3 font-bold text-[var(--dim)]">
+                  你目前是唯讀權限，可以瀏覽與匯出，但不能新增、修改或刪除。
+                </p>
+              )}
             </section>
           )}
 
@@ -290,8 +331,8 @@ export function App() {
               <header className="rounded-3xl bg-[var(--surface)] p-4 shadow-sm sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <h1 className="truncate text-2xl font-black">{project.title}</h1>
-                    <p className="mt-1 text-sm text-[var(--dim)]">
+                    <h1 className="min-w-0 break-words text-2xl font-black">{project.title}</h1>
+                    <p className="mt-1 min-w-0 break-words text-sm text-[var(--dim)]">
                       {project.stickerCount} 張動態貼圖・{STATUS_LABELS[project.status]}
                       {project.character ? `・${project.character}` : ""}
                     </p>
@@ -332,6 +373,11 @@ export function App() {
                 </ol>
               </header>
 
+              {!canWrite && (
+                <p className="mt-3 rounded-2xl bg-[var(--surface)] px-4 py-2.5 font-bold text-[var(--dim)]">
+                  你目前是唯讀權限，可以瀏覽與匯出，但不能新增、修改或刪除。
+                </p>
+              )}
               {/* Desktop tabs */}
               <nav className="mt-4 hidden gap-2 lg:flex" aria-label="工作室分頁">
                 <TabButtons tab={tab} setTab={setTab} />
@@ -351,6 +397,8 @@ export function App() {
                 )}
                 {tab === "export" && (
                   <ExportTab
+                    key={project.id}
+                    canWrite={canWrite}
                     project={project}
                     stickers={stickers}
                     previewBg={previewBg}
@@ -360,6 +408,8 @@ export function App() {
                 )}
                 {tab === "settings" && (
                   <SettingsTab
+                    key={project.id}
+                    canWrite={canWrite}
                     project={project}
                     saveProject={saveProject}
                     notify={setToast}
@@ -405,6 +455,7 @@ export function App() {
       {project && editing && (
         <StickerEditor
           key={editing.id}
+          canWrite={canWrite}
           project={project}
           sticker={editing}
           previewBg={previewBg}
@@ -419,7 +470,7 @@ export function App() {
       {toast && (
         <div
           role="status"
-          className="fixed inset-x-4 bottom-24 z-50 mx-auto max-w-md rounded-2xl bg-[var(--text)] px-4 py-3 text-center font-bold text-[var(--bg)] shadow-lg lg:bottom-8"
+          className="fixed inset-x-4 bottom-24 z-50 mx-auto max-w-md break-words rounded-2xl bg-[var(--text)] px-4 py-3 text-center font-bold text-[var(--bg)] shadow-lg lg:bottom-8"
         >
           {toast}
         </div>
@@ -486,11 +537,13 @@ function TabButtons({
 }
 
 function ProjectRail({
+  canWrite,
   projects,
   activeId,
   onSelect,
   onCreate,
 }: {
+  canWrite: boolean;
   projects: Project[];
   activeId: number | null;
   onSelect: (id: number) => void;
@@ -503,7 +556,8 @@ function ProjectRail({
         <button
           type="button"
           onClick={onCreate}
-          className="rounded-full bg-[var(--accent)] px-3 py-1 text-sm font-bold text-[var(--on-accent)]"
+          disabled={!canWrite}
+          className="rounded-full bg-[var(--accent)] px-3 py-1 text-sm font-bold text-[var(--on-accent)] disabled:opacity-50"
         >
           ＋ 新專案
         </button>
@@ -553,7 +607,7 @@ function StickerGrid({
   return (
     <section aria-label="貼圖格列表">
       <p className="mb-3 text-sm text-[var(--dim)]">
-        點任一格編輯台詞、上傳圖片與調整動畫；也可以直接把圖片拖到格子上。
+        點任一格編輯台詞、上傳圖片與調整動畫；也可以直接把圖片拖到格子上。預覽依匯出設定播放（秒數×循環次數）後停在原位，點進格子可重播。
       </p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
         {stickers.map((sticker) => {
@@ -581,7 +635,7 @@ function StickerGrid({
                 aria-label={`編輯第 ${sticker.slot} 格 ${sticker.phrase || "未填台詞"}`}
                 className="block w-full text-left"
               >
-                <span className={`relative flex aspect-[320/270] items-end justify-center overflow-hidden ${bgClass(previewBg)}`}>
+                <span className={`relative flex aspect-[320/270] items-end justify-center overflow-hidden [container-type:inline-size] ${bgClass(previewBg)}`}>
                   <span className="absolute left-2 top-2 rounded-full bg-[var(--text)] px-2 py-0.5 text-xs font-black text-[var(--bg)]">
                     {String(sticker.slot).padStart(2, "0")}
                   </span>
@@ -643,7 +697,7 @@ function Modal({
     <div className="fixed inset-0 z-40 flex items-end bg-black/50 sm:items-center sm:justify-center sm:p-4" role="dialog" aria-modal="true" aria-label={title}>
       <div className="max-h-[92dvh] w-full overflow-y-auto rounded-t-3xl bg-[var(--surface)] p-5 pb-safe sm:max-w-2xl sm:rounded-3xl">
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-xl font-black">{title}</h2>
+          <h2 className="min-w-0 break-words text-xl font-black">{title}</h2>
           <button
             type="button"
             onClick={onClose}
@@ -734,6 +788,7 @@ function CreateProjectModal({
 }
 
 function StickerEditor({
+  canWrite,
   project,
   sticker,
   previewBg,
@@ -743,6 +798,7 @@ function StickerEditor({
   invalidate,
   uploading,
 }: {
+  canWrite: boolean;
   project: ProjectDetail;
   sticker: Sticker;
   previewBg: PreviewBg;
@@ -762,6 +818,7 @@ function StickerEditor({
   const [note, setNote] = useState(sticker.note);
   const [checks, setChecks] = useState<Checks>(sticker.checks);
   const [playing, setPlaying] = useState(true);
+  const [replayKey, setReplayKey] = useState(0);
   const [downloading, setDownloading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -782,7 +839,7 @@ function StickerEditor({
 
   const save = useMutation({
     mutationFn: () =>
-      api.updateSticker({ id: sticker.id, phrase, expression, animType, intensity, frames, seconds, loops, note, checks }),
+      api.updateSticker({ id: sticker.id, phrase, expression, animType, intensity, frames, seconds, loops, note, checks, expectedUpdatedAt: sticker.updatedAt }),
     onSuccess: () => {
       invalidate();
       notify(`第 ${sticker.slot} 格已儲存`);
@@ -805,7 +862,7 @@ function StickerEditor({
       await navigator.clipboard.writeText(buildPrompt(project, draft));
       notify("生圖提示詞已複製");
     } catch {
-      notify("複製失敗，請長按選取文字手動複製");
+      notify("複製失敗，請長按選取下方提示詞文字手動複製");
     }
   };
 
@@ -833,7 +890,7 @@ function StickerEditor({
         {/* Preview + upload */}
         <div>
           <div
-            className={`relative flex aspect-[320/270] items-end justify-center overflow-hidden rounded-2xl ${bgClass(previewBg)}`}
+            className={`relative flex aspect-[320/270] items-end justify-center overflow-hidden rounded-2xl [container-type:inline-size] ${bgClass(previewBg)}`}
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
@@ -842,6 +899,7 @@ function StickerEditor({
           >
             {sticker.imageUrl ? (
               <img
+                key={replayKey}
                 src={sticker.imageUrl}
                 alt={`第 ${sticker.slot} 格動畫預覽`}
                 className="sticker-anim max-h-[86%] max-w-[84%] object-contain"
@@ -858,10 +916,13 @@ function StickerEditor({
             <button type="button" onClick={() => setPlaying(!playing)} aria-pressed={playing} className="rounded-full bg-[var(--surface-alt)] px-4 py-1.5 font-black">
               {playing ? "⏸ 暫停預覽" : "▶ 播放預覽"}
             </button>
-            <span className="text-sm text-[var(--dim)]">預覽比例 320×270・{frames} 格・{seconds} 秒×{loops} 循環</span>
+            <button type="button" onClick={() => { setPlaying(true); setReplayKey((n) => n + 1); }} className="rounded-full bg-[var(--surface-alt)] px-4 py-1.5 font-black">
+              ↻ 重播預覽
+            </button>
+            <span className="text-sm text-[var(--dim)]">預覽比例 320×270・{frames} 格・{seconds} 秒×{loops} 循環（與匯出相同，播完停在原位）</span>
           </div>
           {sticker.imageUrl && (
-            <p className="mt-1 text-sm text-[var(--dim)]">
+            <p className="mt-1 break-all text-sm text-[var(--dim)]">
               {sticker.imageName}・原始 {sticker.imageWidth}×{sticker.imageHeight}・
               {sticker.imageSize ? formatBytes(sticker.imageSize) : ""}
               {sticker.imageMime !== "image/png" && "・非 PNG，匯出會轉 PNG，透明背景建議用 PNG"}
@@ -879,7 +940,7 @@ function StickerEditor({
             }}
           />
           <div className="mt-2 flex flex-wrap gap-2">
-            <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading} className="rounded-xl bg-[var(--accent)] px-4 py-2 font-black text-[var(--on-accent)] disabled:opacity-50">
+            <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading || !canWrite} className="rounded-xl bg-[var(--accent)] px-4 py-2 font-black text-[var(--on-accent)] disabled:opacity-50">
               {uploading ? "上傳中…" : sticker.imageUrl ? "換一張圖" : "上傳圖片"}
             </button>
             {sticker.imageUrl && (
@@ -887,7 +948,7 @@ function StickerEditor({
                 <button type="button" onClick={() => void downloadApng()} disabled={downloading || timingError} className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black disabled:opacity-50">
                   {downloading ? "產生中…" : "下載這格 APNG"}
                 </button>
-                <button type="button" onClick={() => remove.mutate()} className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black text-[var(--coral)]">
+                <button type="button" onClick={() => remove.mutate()} disabled={!canWrite} className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black text-[var(--coral)] disabled:opacity-50">
                   移除圖片
                 </button>
               </>
@@ -966,6 +1027,12 @@ function StickerEditor({
           </div>
         </fieldset>
 
+        <div>
+          <p className={labelClass}>這一格的生圖提示詞（複製失敗時可長按選取下方文字）</p>
+          <pre className="max-h-44 select-text overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-[var(--bg)] p-3 text-sm leading-relaxed text-[var(--dim)]">
+            {buildPrompt(project, draft)}
+          </pre>
+        </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => void copyPrompt()} className="rounded-xl bg-[var(--surface-alt)] px-4 py-2.5 font-black">
             複製生圖提示詞
@@ -973,7 +1040,7 @@ function StickerEditor({
           <button
             type="button"
             onClick={() => save.mutate()}
-            disabled={save.isPending || timingError}
+            disabled={save.isPending || timingError || !canWrite}
             className="flex-1 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-lg font-black text-[var(--on-accent)] disabled:opacity-50"
           >
             {save.isPending ? "儲存中…" : "儲存這一格"}
@@ -1023,7 +1090,7 @@ function PromptTab({
         {stickers.map((s) => (
           <article key={s.id} className="rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
             <div className="mb-2 flex items-center justify-between gap-2">
-              <h3 className="font-black">
+              <h3 className="min-w-0 break-words font-black">
                 {String(s.slot).padStart(2, "0")}・{s.phrase || "（未填台詞）"}
               </h3>
               <button type="button" onClick={() => void copy(buildPrompt(project, s), `第 ${s.slot} 格提示詞已複製`)} className="shrink-0 rounded-full bg-[var(--surface-alt)] px-3 py-1 text-sm font-black">
@@ -1047,12 +1114,14 @@ interface ExportEntry {
 }
 
 function ExportTab({
+  canWrite,
   project,
   stickers,
   previewBg,
   saveProject,
   notify,
 }: {
+  canWrite: boolean;
   project: ProjectDetail;
   stickers: Sticker[];
   previewBg: PreviewBg;
@@ -1060,11 +1129,30 @@ function ExportTab({
   notify: (msg: string) => void;
 }) {
   const [entries, setEntries] = useState<ExportEntry[] | null>(null);
+  const [generatedSignature, setGeneratedSignature] = useState("");
   const [generating, setGenerating] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number; label: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const missing = stickers.filter((s) => !s.imageUrl);
-  const mainSticker = stickers.find((s) => s.slot === project.mainSlot) ?? stickers.find((s) => s.imageUrl);
+  // LT-06: only adopt a main/tab slot that exists AND has an image;
+  // otherwise fall back to the first slot with an image.
+  const mainSticker =
+    stickers.find((s) => s.slot === project.mainSlot && s.imageUrl) ??
+    stickers.find((s) => s.imageUrl);
   const tabSticker =
-    stickers.find((s) => s.slot === project.tabSlot) ?? mainSticker;
+    stickers.find((s) => s.slot === project.tabSlot && s.imageUrl) ?? mainSticker;
+  const mainPointerInvalid =
+    project.mainSlot !== null && !stickers.some((s) => s.slot === project.mainSlot && s.imageUrl);
+  const tabPointerInvalid =
+    project.tabSlot !== null && !stickers.some((s) => s.slot === project.tabSlot && s.imageUrl);
+  // LT-03: any change to sources or sticker settings makes the generated
+  // list stale; ZIP download is blocked until it is regenerated.
+  const signature = JSON.stringify({
+    main: mainSticker?.slot ?? null,
+    tab: tabSticker?.slot ?? null,
+    stickers: stickers.map((s) => [s.slot, s.imageUrl, s.animType, s.intensity, s.frames, s.seconds, s.loops]),
+  });
+  const stale = entries !== null && signature !== generatedSignature;
   const oversize = (entries ?? []).filter((e) => e.blob.size > ONE_MB);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.blob.size, 0);
 
@@ -1077,28 +1165,40 @@ function ExportTab({
       notify("請先選主圖與標籤圖來源");
       return;
     }
+    const controller = new AbortController();
+    abortRef.current = controller;
     setGenerating(true);
+    const total = stickers.length + 2;
+    let done = 0;
+    const tick = (label: string) => {
+      done += 1;
+      setProgress({ done, total, label });
+    };
     try {
       const out: ExportEntry[] = [];
+      setProgress({ done: 0, total, label: "main.png" });
       out.push({
         name: "main.png",
-        blob: await buildApng(mainSticker.imageUrl, 240, 240, mainSticker),
-        meta: `主圖 240×240・${mainSticker.frames} 格・${mainSticker.seconds} 秒×${mainSticker.loops}`,
+        blob: await buildApng(mainSticker.imageUrl, 240, 240, mainSticker, { signal: controller.signal }),
+        meta: `主圖 240×240・第 ${mainSticker.slot} 格・${mainSticker.frames} 格・${mainSticker.seconds} 秒×${mainSticker.loops}`,
       });
+      tick("tab.png");
       out.push({
         name: "tab.png",
         blob: await buildStaticPng(tabSticker.imageUrl, 96, 74),
-        meta: "標籤圖 96×74・靜態 PNG",
+        meta: `標籤圖 96×74・第 ${tabSticker.slot} 格・靜態 PNG`,
       });
       for (const s of stickers) {
         if (!s.imageUrl) continue;
+        tick(`${String(s.slot).padStart(2, "0")}.png`);
         out.push({
           name: `${String(s.slot).padStart(2, "0")}.png`,
-          blob: await buildApng(s.imageUrl, 320, 270, s),
+          blob: await buildApng(s.imageUrl, 320, 270, s, { signal: controller.signal }),
           meta: `320×270・${s.frames} 格・${s.seconds} 秒×${s.loops} 循環・${ANIM_LABELS[s.animType]}`,
         });
       }
       setEntries(out);
+      setGeneratedSignature(signature);
       const over = out.filter((e) => e.blob.size > ONE_MB);
       notify(
         over.length > 0
@@ -1106,17 +1206,46 @@ function ExportTab({
           : "匯出清單已產生，規格檢查通過",
       );
     } catch (e) {
-      notify(e instanceof Error ? e.message : "匯出產生失敗");
+      if (e instanceof DOMException && e.name === "AbortError") {
+        notify("匯出已取消，清單未更新");
+      } else {
+        notify(e instanceof Error ? e.message : "匯出產生失敗");
+      }
     } finally {
       setGenerating(false);
+      setProgress(null);
+      abortRef.current = null;
     }
   };
 
   const downloadZip = async () => {
-    if (!entries || oversize.length > 0) return;
-    const zip = await buildZip(entries.map((e) => ({ name: e.name, blob: e.blob })));
-    downloadBlob(zip, `${project.title || "line-stickers"}.zip`);
-    notify(`ZIP 已下載（${formatBytes(zip.size)}），可上傳 LINE Creators Market`);
+    if (!entries || oversize.length > 0 || stale) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setGenerating(true);
+    try {
+      const zip = await buildZip(
+        entries.map((e) => ({ name: e.name, blob: e.blob })),
+        {
+          signal: controller.signal,
+          onProgress: (done, total) => setProgress({ done, total, label: "打包 ZIP" }),
+        },
+      );
+      downloadBlob(zip, `${project.title || "line-stickers"}.zip`);
+      notify(`ZIP 已下載（${formatBytes(zip.size)}），可上傳 LINE Creators Market`);
+    } catch (e) {
+      notify(
+        e instanceof DOMException && e.name === "AbortError"
+          ? "打包已取消"
+          : e instanceof Error
+            ? e.message
+            : "打包失敗",
+      );
+    } finally {
+      setGenerating(false);
+      setProgress(null);
+      abortRef.current = null;
+    }
   };
 
   const slotOptions = stickers.filter((s) => s.imageUrl);
@@ -1126,6 +1255,12 @@ function ExportTab({
       <div className="grid gap-4 lg:grid-cols-2">
         <div className="rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
           <h3 className="mb-3 font-black">主圖與標籤圖</h3>
+          {(mainPointerInvalid || tabPointerInvalid) && (
+            <p className="mb-3 rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-sm font-bold text-[var(--coral)]">
+              原先選的{mainPointerInvalid ? "主圖" : ""}{mainPointerInvalid && tabPointerInvalid ? "／" : ""}{tabPointerInvalid ? "標籤圖" : ""}
+              來源格已無圖片，已自動改用有圖的格子，請確認後重新選擇。
+            </p>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className={labelClass} htmlFor="main-slot">主圖來源（240×240 APNG）</label>
@@ -1133,6 +1268,7 @@ function ExportTab({
                 id="main-slot"
                 className={inputClass}
                 value={mainSticker?.slot ?? ""}
+                disabled={!canWrite}
                 onChange={(e) => saveProject({ mainSlot: Number(e.target.value) })}
               >
                 {slotOptions.length === 0 && <option value="">尚無圖片</option>}
@@ -1140,9 +1276,9 @@ function ExportTab({
                   <option key={s.id} value={s.slot}>第 {s.slot} 格・{s.phrase}</option>
                 ))}
               </select>
-              <div className={`mt-2 flex aspect-square items-end justify-center overflow-hidden rounded-2xl ${bgClass(previewBg)}`}>
+              <div className={`mt-2 flex aspect-square items-end justify-center overflow-hidden rounded-2xl [container-type:inline-size] ${bgClass(previewBg)}`}>
                 {mainSticker?.imageUrl && (
-                  <img src={mainSticker.imageUrl} alt="主圖預覽" className="sticker-anim max-h-[86%] max-w-[84%] object-contain" style={animStyle(mainSticker, true)} />
+                  <img src={mainSticker.imageUrl} alt="主圖預覽" className="sticker-anim object-contain" style={animStyle(mainSticker, true)} />
                 )}
               </div>
             </div>
@@ -1152,6 +1288,7 @@ function ExportTab({
                 id="tab-slot"
                 className={inputClass}
                 value={tabSticker?.slot ?? ""}
+                disabled={!canWrite}
                 onChange={(e) => saveProject({ tabSlot: Number(e.target.value) })}
               >
                 {slotOptions.length === 0 && <option value="">尚無圖片</option>}
@@ -1196,32 +1333,47 @@ function ExportTab({
         ) : (
           <p className="text-sm text-[var(--dim)]">全部 {stickers.length} 格都有圖片，可以產生匯出清單檢查每檔大小。</p>
         )}
+        {stale && (
+          <p className="mt-2 rounded-xl bg-[var(--surface-alt)] px-3 py-2 font-bold text-[var(--coral)]">
+            主圖／標籤來源或貼圖設定已變更，下方清單是舊的，請重新產生後再下載 ZIP。
+          </p>
+        )}
         <div className="mt-3 flex flex-wrap gap-2">
           <button type="button" onClick={() => void generate()} disabled={generating || missing.length > 0} className="rounded-xl bg-[var(--accent)] px-5 py-2.5 font-black text-[var(--on-accent)] disabled:opacity-50">
-            {generating ? "產生中…" : "產生匯出清單（檢查規格）"}
+            {generating ? "產生中…" : stale ? "重新產生匯出清單" : "產生匯出清單（檢查規格）"}
           </button>
-          <button type="button" onClick={() => void downloadZip()} disabled={!entries || oversize.length > 0} className="rounded-xl bg-[var(--text)] px-5 py-2.5 font-black text-[var(--bg)] disabled:opacity-40">
-            下載整組 ZIP{entries ? `（${formatBytes(zipSize)}）` : ""}
+          <button type="button" onClick={() => void downloadZip()} disabled={!entries || oversize.length > 0 || stale || generating} className="rounded-xl bg-[var(--text)] px-5 py-2.5 font-black text-[var(--bg)] disabled:opacity-40">
+            下載整組 ZIP{entries && !stale ? `（${formatBytes(zipSize)}）` : ""}
           </button>
+          {generating && (
+            <button type="button" onClick={() => abortRef.current?.abort()} className="rounded-xl bg-[var(--surface-alt)] px-5 py-2.5 font-black text-[var(--coral)]">
+              取消匯出
+            </button>
+          )}
         </div>
-        {oversize.length > 0 && (
+        {progress && (
+          <div className="mt-3" role="status" aria-label={`匯出進度 ${progress.done}/${progress.total}`}>
+            <ProgressBar label={`匯出中 ${progress.done}/${progress.total}・${progress.label}`} value={progress.total ? progress.done / progress.total : 0} />
+          </div>
+        )}
+        {oversize.length > 0 && !stale && (
           <p className="mt-2 font-bold text-[var(--coral)]">
             超過 1MB：{oversize.map((e) => `${e.name}（${formatBytes(e.blob.size)}）`).join("、")}。
             請到該格減少格數或降低強度，再重新產生。
           </p>
         )}
         {entries && (
-          <ul className="mt-3 divide-y divide-[var(--border)]">
+          <ul className={`mt-3 divide-y divide-[var(--border)] ${stale ? "opacity-50" : ""}`}>
             {entries.map((entry) => (
               <li key={entry.name} className="flex items-center justify-between gap-2 py-2 text-sm">
                 <span className="min-w-0">
                   <span className="font-black">{entry.name}</span>
-                  <span className="block truncate text-[var(--dim)]">{entry.meta}</span>
+                  <span className="block break-words text-[var(--dim)]">{entry.meta}</span>
                 </span>
                 <span className={`shrink-0 font-black ${entry.blob.size > ONE_MB ? "text-[var(--coral)]" : ""}`}>
                   {formatBytes(entry.blob.size)}
                 </span>
-                <button type="button" onClick={() => downloadBlob(entry.blob, entry.name)} aria-label={`下載 ${entry.name}`} className="shrink-0 rounded-full bg-[var(--surface-alt)] px-3 py-1 font-black">
+                <button type="button" onClick={() => downloadBlob(entry.blob, entry.name)} disabled={stale} aria-label={`下載 ${entry.name}`} className="shrink-0 rounded-full bg-[var(--surface-alt)] px-3 py-1 font-black disabled:opacity-40">
                   下載
                 </button>
               </li>
@@ -1238,6 +1390,7 @@ function ExportTab({
               <input
                 type="checkbox"
                 checked={project.submission[key]}
+                disabled={!canWrite}
                 onChange={(e) =>
                   saveProject({ submission: { ...project.submission, [key]: e.target.checked } })
                 }
@@ -1253,12 +1406,14 @@ function ExportTab({
 }
 
 function SettingsTab({
+  canWrite,
   project,
   saveProject,
   notify,
   invalidate,
   onDeleted,
 }: {
+  canWrite: boolean;
   project: ProjectDetail;
   saveProject: (patch: Partial<Omit<ProjectDetail, "id" | "createdAt" | "updatedAt" | "stickerCount">>) => void;
   notify: (msg: string) => void;
@@ -1272,7 +1427,13 @@ function SettingsTab({
   const [confirmCount, setConfirmCount] = useState<8 | 16 | 24 | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  // Sync local form only when switching projects; refetches of the same
+  // project must not overwrite what the user is typing. Saving carries
+  // expectedUpdatedAt, so a concurrent edit surfaces as a conflict error.
+  const syncedProjectId = useRef(project.id);
   useEffect(() => {
+    if (syncedProjectId.current === project.id) return;
+    syncedProjectId.current = project.id;
     setTitle(project.title);
     setCharacter(project.character);
     setStyle(project.style);
@@ -1333,7 +1494,7 @@ function SettingsTab({
             ))}
           </select>
         </div>
-        <button type="submit" className="rounded-xl bg-[var(--accent)] px-6 py-2.5 font-black text-[var(--on-accent)]">
+        <button type="submit" disabled={!canWrite} className="rounded-xl bg-[var(--accent)] px-6 py-2.5 font-black text-[var(--on-accent)] disabled:opacity-50">
           儲存設定
         </button>
       </form>
@@ -1347,7 +1508,7 @@ function SettingsTab({
               key={n}
               type="button"
               aria-pressed={project.stickerCount === n}
-              disabled={project.stickerCount === n || setCount.isPending}
+              disabled={project.stickerCount === n || setCount.isPending || !canWrite}
               onClick={() => {
                 if (n < project.stickerCount) setConfirmCount(n);
                 else setCount.mutate(n);
@@ -1363,7 +1524,7 @@ function SettingsTab({
       <div className="rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
         <h3 className="mb-1 font-black text-[var(--coral)]">刪除專案</h3>
         <p className="mb-3 text-sm text-[var(--dim)]">會連同所有貼圖格與上傳圖片一起刪除，不可復原。</p>
-        <button type="button" onClick={() => setConfirmDelete(true)} className="rounded-xl bg-[var(--coral)] px-5 py-2.5 font-black text-white">
+        <button type="button" onClick={() => setConfirmDelete(true)} disabled={!canWrite} className="rounded-xl bg-[var(--coral)] px-5 py-2.5 font-black text-white disabled:opacity-50">
           刪除這個專案
         </button>
       </div>
@@ -1387,7 +1548,7 @@ function SettingsTab({
 
       {confirmDelete && (
         <Modal title="確認刪除專案" onClose={() => setConfirmDelete(false)}>
-          <p className="leading-relaxed">
+          <p className="min-w-0 break-words leading-relaxed">
             「{project.title}」會連同 {project.stickerCount} 格貼圖與所有上傳圖片一起刪除，不可復原。確定嗎？
           </p>
           <div className="mt-4 flex gap-2">

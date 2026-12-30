@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, sqliteTable, text, unique } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -24,7 +24,9 @@ export const projects = sqliteTable("projects", {
 
 export const stickers = sqliteTable("stickers", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  projectId: integer("project_id").notNull(),
+  projectId: integer("project_id")
+    .notNull()
+    .references(() => projects.id, { onDelete: "cascade" }),
   slot: integer("slot").notNull(),
   phrase: text("phrase").notNull().default(""),
   expression: text("expression").notNull().default(""),
@@ -46,6 +48,14 @@ export const stickers = sqliteTable("stickers", {
   imageHeight: integer("image_height"),
   imageSize: integer("image_size"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+}, (table) => [unique("stickers_project_slot_unique").on(table.projectId, table.slot)]);
+
+export const pendingBlobDeletes = sqliteTable("pending_blob_deletes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  blobKey: text("blob_key").notNull().unique(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });

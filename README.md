@@ -57,3 +57,7 @@ bun run typecheck
 ## 未包含
 
 - `node_modules/`（可 `bun install` 重裝）、`app.db*`（空間資料庫，含使用者專案與上傳圖片，不推送）、`icon.webp`、`client/dist*`、`server/dist`、`.space-build*/`、`.harness/`、`audits/`、`.xmds-icon`、`*.tsbuildinfo*`。
+
+## 執行環境補充（LT-13）
+
+`package.json` 中 `@hatch/space-sdk` 使用本機絕對路徑依賴 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，這是 Muse 平台提供的 SDK tarball，只存在於 Muse 主機上；在其他機器上 clone 此 repo 會因找不到該路徑而無法安裝。要移植到一般環境，需把 `@hatch/space-sdk` 換成公開 registry 版本（若有）或自行實作 `defineAction`／`ctx.db`／`ctx.blobs` 等 SDK 介面。其餘依賴（react、@tanstack/react-query、drizzle-orm、zod、tailwindcss）皆為 npm registry 公開版本。

@@ -76,25 +76,33 @@ body {
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
 
+/* LT-08: preview keyframes mirror the exported APNG motion: neutral at
+   t=0, peak at t=1/4 (sin), back through neutral, opposite peak at 3/4;
+   bounce peaks upward at t=1/2. Iteration count = exported loops. */
 @keyframes sticker-bounce {
   0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(calc(var(--amp, 14px) * -1)); }
+  50% { transform: translateY(calc(var(--amp-y, 16px) * -1)); }
 }
 @keyframes sticker-sway {
-  0%, 100% { transform: rotate(calc(var(--deg, 6deg) * -1)); }
-  50% { transform: rotate(var(--deg, 6deg)); }
+  0%, 50%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(var(--deg, 7deg)); }
+  75% { transform: rotate(calc(var(--deg, 7deg) * -1)); }
 }
 @keyframes sticker-pulse {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(var(--scale-to, 1.08)); }
+  0%, 50%, 100% { transform: scale(1); }
+  25% { transform: scale(var(--scale-to, 1.07)); }
+  75% { transform: scale(var(--scale-from, 0.93)); }
 }
 @keyframes sticker-slide {
-  0%, 100% { transform: translateX(calc(var(--amp, 16px) * -1)); }
-  50% { transform: translateX(var(--amp, 16px)); }
+  0%, 50%, 100% { transform: translateX(0); }
+  25% { transform: translateX(var(--amp-x, 20px)); }
+  75% { transform: translateX(calc(var(--amp-x, 20px) * -1)); }
 }
 @keyframes sticker-spin {
-  0%, 100% { transform: rotate(calc(var(--deg, 14deg) * -1)) translateY(0); }
-  50% { transform: rotate(var(--deg, 14deg)) translateY(calc(var(--amp, 8px) * -1)); }
+  0%, 100% { transform: rotate(0deg) translateY(0) scale(1); }
+  25% { transform: rotate(var(--deg, 16deg)) translateY(calc(var(--amp-y, 6px) * -0.5)) scale(var(--scale-to, 1.03)); }
+  50% { transform: rotate(0deg) translateY(calc(var(--amp-y, 6px) * -1)) scale(1); }
+  75% { transform: rotate(calc(var(--deg, 16deg) * -1)) translateY(calc(var(--amp-y, 6px) * -0.5)) scale(var(--scale-from, 0.97)); }
 }
 
 .sticker-anim {

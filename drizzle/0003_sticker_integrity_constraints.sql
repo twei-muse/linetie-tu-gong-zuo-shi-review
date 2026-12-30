@@ -1,0 +1,40 @@
+CREATE TABLE stickers_new (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  slot INTEGER NOT NULL,
+  phrase TEXT NOT NULL DEFAULT '',
+  expression TEXT NOT NULL DEFAULT '',
+  anim_type TEXT NOT NULL DEFAULT 'bounce',
+  intensity INTEGER NOT NULL DEFAULT 5,
+  frames INTEGER NOT NULL DEFAULT 8,
+  seconds INTEGER NOT NULL DEFAULT 2,
+  loops INTEGER NOT NULL DEFAULT 1,
+  note TEXT NOT NULL DEFAULT '',
+  checks TEXT NOT NULL DEFAULT '{}',
+  image_blob_key TEXT,
+  image_name TEXT,
+  image_mime TEXT,
+  image_width INTEGER,
+  image_height INTEGER,
+  image_size INTEGER,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (project_id, slot)
+);
+--> statement-breakpoint
+INSERT INTO stickers_new (id, project_id, slot, phrase, expression, anim_type, intensity, frames, seconds, loops, note, checks, image_blob_key, image_name, image_mime, image_width, image_height, image_size, updated_at)
+SELECT id, project_id, slot, phrase, expression, anim_type, intensity, frames, seconds, loops, note, checks, image_blob_key, image_name, image_mime, image_width, image_height, image_size, updated_at
+FROM stickers
+WHERE project_id IN (SELECT id FROM projects)
+  AND id IN (SELECT MAX(id) FROM stickers GROUP BY project_id, slot);
+--> statement-breakpoint
+DROP TABLE stickers;
+--> statement-breakpoint
+ALTER TABLE stickers_new RENAME TO stickers;
+--> statement-breakpoint
+CREATE INDEX stickers_project_idx ON stickers (project_id, slot);
+--> statement-breakpoint
+CREATE TABLE pending_blob_deletes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  blob_key TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);

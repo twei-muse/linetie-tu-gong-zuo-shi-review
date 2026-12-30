@@ -137,7 +137,10 @@ async function imageFromUrl(url: string): Promise<HTMLImageElement> {
   }
 }
 
-/** Draw one animation frame onto a transparent canvas of w×h. */
+/** Draw one animation frame onto a transparent canvas of w×h.
+ * LT-04: the fit box is shrunk by the worst-case transformed bounding box
+ * over the whole cycle, so even intensity 10 (slide ±40px, bounce -32px,
+ * pulse 1.14x, spin ±32°) never clips outside the canvas. */
 function drawFrame(
   img: HTMLImageElement,
   w: number,
@@ -151,21 +154,44 @@ function drawFrame(
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("無法建立畫布");
   ctx.clearRect(0, 0, w, h);
-  // Reserve headroom/side room so motion never clips the artwork.
-  const padX = Math.round(w * 0.09);
-  const padTop = Math.round(h * 0.11);
-  const padBottom = Math.round(h * 0.03);
-  const boxW = w - padX * 2;
-  const boxH = h - padTop - padBottom;
-  const fit = Math.min(boxW / img.naturalWidth, boxH / img.naturalHeight);
-  const drawW = img.naturalWidth * fit;
-  const drawH = img.naturalHeight * fit;
-  const cx = w / 2;
-  const baseY = padTop + boxH; // bottom of the fit box
-  const m = motionAt(settings, t);
+  const margin = 4;
+  const fit = Math.min((w - margin * 2) / img.naturalWidth, (h - margin * 2) / img.naturalHeight);
+  let drawW = img.naturalWidth * fit;
+  let drawH = img.naturalHeight * fit;
   const scaleX = w / 320;
   const scaleY = h / 270;
-  ctx.translate(cx + m.x * scaleX, baseY + m.y * scaleY);
+  // Sample the full cycle: artwork rect is x[-drawW/2, drawW/2],
+  // y[-drawH, 0] around the bottom-center anchor before motion.
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  const corners: [number, number][] = [
+    [-drawW / 2, -drawH], [drawW / 2, -drawH], [-drawW / 2, 0], [drawW / 2, 0],
+    [0, -drawH], [-drawW / 2, -drawH / 2], [drawW / 2, -drawH / 2], [0, 0],
+  ];
+  for (let i = 0; i < 72; i++) {
+    const m = motionAt(settings, i / 72);
+    const cos = Math.cos(m.rotate);
+    const sin = Math.sin(m.rotate);
+    for (const [x, y] of corners) {
+      const sx = x * m.scale;
+      const sy = y * m.scale;
+      const rx = sx * cos - sy * sin + m.x * scaleX;
+      const ry = sx * sin + sy * cos + m.y * scaleY;
+      if (rx < minX) minX = rx;
+      if (rx > maxX) maxX = rx;
+      if (ry < minY) minY = ry;
+      if (ry > maxY) maxY = ry;
+    }
+  }
+  const bboxW = maxX - minX;
+  const bboxH = maxY - minY;
+  const shrink = Math.min(1, (w - margin * 2) / bboxW, (h - margin * 2) / bboxH);
+  drawW *= shrink;
+  drawH *= shrink;
+  // Anchor so the (shrunk) motion bounding box is centered in the canvas.
+  const anchorX = w / 2 - ((minX + maxX) / 2) * shrink;
+  const anchorY = h / 2 - ((minY + maxY) / 2) * shrink;
+  const m = motionAt(settings, t);
+  ctx.translate(anchorX + m.x * scaleX * shrink, anchorY + m.y * scaleY * shrink);
   ctx.rotate(m.rotate);
   ctx.scale(m.scale, m.scale);
   ctx.drawImage(img, -drawW / 2, -drawH, drawW, drawH);
@@ -184,19 +210,38 @@ function canvasPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   });
 }
 
+export interface ExportOptions {
+  signal?: AbortSignal;
+  onProgress?: (done: number, total: number) => void;
+}
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw new DOMException("匯出已取消", "AbortError");
+}
+
+/** Yield to the main thread so progress/cancel stay responsive (LT-07). */
+export function yieldToMain(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 /** Build a real APNG (extension .png) from a source image URL. */
 export async function buildApng(
   imageUrl: string,
   w: number,
   h: number,
   settings: AnimSettings,
+  options: ExportOptions = {},
 ): Promise<Blob> {
+  throwIfAborted(options.signal);
   const img = await imageFromUrl(imageUrl);
   const frames: PngParts[] = [];
   for (let i = 0; i < settings.frames; i++) {
+    throwIfAborted(options.signal);
     const t = i / settings.frames;
     const canvas = drawFrame(img, w, h, settings, t);
     frames.push(parsePng(await canvasPngBytes(canvas)));
+    options.onProgress?.(i + 1, settings.frames);
+    await yieldToMain();
   }
   const first = frames[0];
   if (!first) throw new Error("沒有畫格");
@@ -255,7 +300,7 @@ export interface ZipEntry {
   blob: Blob;
 }
 
-export async function buildZip(entries: ZipEntry[]): Promise<Blob> {
+export async function buildZip(entries: ZipEntry[], options: ExportOptions = {}): Promise<Blob> {
   const now = new Date();
   const dosTime =
     ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
@@ -267,7 +312,9 @@ export async function buildZip(entries: ZipEntry[]): Promise<Blob> {
   const u16le = (v: number) => new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
   const u32le = (v: number) =>
     new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+  let entryIndex = 0;
   for (const entry of entries) {
+    throwIfAborted(options.signal);
     const data = new Uint8Array(await entry.blob.arrayBuffer());
     const nameBytes = ascii(entry.name);
     const crc = crc32(data);
@@ -309,6 +356,9 @@ export async function buildZip(entries: ZipEntry[]): Promise<Blob> {
       ]),
     );
     offset += local.length + data.length;
+    entryIndex += 1;
+    options.onProgress?.(entryIndex, entries.length);
+    await yieldToMain();
   }
   const central = concat(centralParts);
   const end = concat([

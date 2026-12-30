@@ -15,6 +15,13 @@
       "when": 1798606803621,
       "tag": "0002_sticker_studio_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798608803296,
+      "tag": "0003_sticker_integrity_constraints",
+      "breakpoints": true
     }
   ]
 }
