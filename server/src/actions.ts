@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 const DEFAULT_PHRASES = [
@@ -118,6 +118,7 @@ const stickerShape = z.object({
   imageWidth: z.number().nullable(),
   imageHeight: z.number().nullable(),
   imageSize: z.number().nullable(),
+  hasPreviousImage: z.boolean(),
   updatedAt: z.string(),
 });
 
@@ -178,6 +179,7 @@ async function stickerOut(ctx: Ctx, row: StickerRow): Promise<z.infer<typeof sti
     imageWidth: row.imageWidth,
     imageHeight: row.imageHeight,
     imageSize: row.imageSize,
+    hasPreviousImage: Boolean(row.prevImageBlobKey),
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -222,10 +224,12 @@ async function deleteBlobTracked(ctx: Ctx, key: string) {
 async function sweepProjectBlobs(ctx: Ctx, projectId: number) {
   const db = ctx.db<typeof schema>();
   const remaining = await db
-    .select({ key: schema.stickers.imageBlobKey })
+    .select({ key: schema.stickers.imageBlobKey, prevKey: schema.stickers.prevImageBlobKey })
     .from(schema.stickers)
     .where(eq(schema.stickers.projectId, projectId));
-  const referenced = new Set(remaining.map((r) => r.key).filter(Boolean));
+  const referenced = new Set(
+    remaining.flatMap((r) => [r.key, r.prevKey]).filter(Boolean),
+  );
   const [projectRow] = await db
     .select({ key: schema.projects.referenceBlobKey })
     .from(schema.projects)
@@ -275,7 +279,7 @@ async function processPendingBlobDeletes(ctx: Ctx): Promise<number> {
     const [ref] = await db
       .select({ id: schema.stickers.id })
       .from(schema.stickers)
-      .where(eq(schema.stickers.imageBlobKey, row.blobKey));
+      .where(or(eq(schema.stickers.imageBlobKey, row.blobKey), eq(schema.stickers.prevImageBlobKey, row.blobKey)));
     const [refProject] = ref
       ? [undefined]
       : await db
@@ -299,7 +303,7 @@ async function processPendingBlobDeletes(ctx: Ctx): Promise<number> {
     const [refAgain] = await db
       .select({ id: schema.stickers.id })
       .from(schema.stickers)
-      .where(eq(schema.stickers.imageBlobKey, row.blobKey));
+      .where(or(eq(schema.stickers.imageBlobKey, row.blobKey), eq(schema.stickers.prevImageBlobKey, row.blobKey)));
     const [refProjectAgain] = refAgain
       ? [undefined]
       : await db
@@ -713,6 +717,23 @@ async function validateUploadedImage(
  * takes a text prompt only (no reference-image input), so the reference
  * photo is first turned into a detailed character description by vision
  * inference and that description anchors every slot. */
+/** Chroma-key background color for generation: the generator cannot
+ * make a transparent background, so it paints one flat solid key color
+ * and the client removes it afterwards. Pick the first candidate whose
+ * color family is not mentioned in the character/style/phrase text, so
+ * the key color does not collide with the character itself. */
+function pickKeyColor(text: string): { name: string; hex: string; avoid: string } {
+  const candidates = [
+    { name: "pure magenta", hex: "#FF00FF", avoid: "magenta, pink or purple-pink", words: ["洋紅", "粉紅", "桃紅", "粉色", "magenta", "pink"] },
+    { name: "pure green", hex: "#00FF00", avoid: "bright green", words: ["綠", "green"] },
+    { name: "pure blue", hex: "#0000FF", avoid: "pure blue", words: ["藍", "blue"] },
+    { name: "pure yellow", hex: "#FFFF00", avoid: "bright yellow", words: ["黃", "yellow"] },
+  ];
+  const lower = text.toLowerCase();
+  const found = candidates.find((c) => !c.words.some((w) => lower.includes(w)));
+  return found ?? { name: "pure magenta", hex: "#FF00FF", avoid: "magenta, pink or purple-pink", words: [] };
+}
+
 function buildGenerationPrompt(
   project: ProjectRow,
   sticker: StickerRow,
@@ -724,6 +745,9 @@ function buildGenerationPrompt(
   const style = project.style.trim() || "粗黑框線、平塗上色、表情誇張可愛";
   const phrase = sticker.phrase.trim();
   const expression = sticker.expression.trim() || "配合台詞的自然表情與動作";
+  const key = pickKeyColor(
+    `${character} ${project.character} ${style} ${expression} ${phrase}`,
+  );
   return [
     "Draw one LINE animated-sticker style illustration (single static image).",
     `Character (keep exactly this appearance in every sticker): ${character}`,
@@ -735,8 +759,9 @@ function buildGenerationPrompt(
     phrase
       ? `Include the Traditional Chinese text 「${phrase}」 as bold, clear, correctly written sticker lettering integrated into the image, large and easy to read. Every character must be exactly 「${phrase}」 with no extra text.`
       : "No text in the image.",
-    "Composition: character centered, full body or upper body, generous margin around the character for animation movement, landscape composition.",
-    "Background: fully transparent background if possible; otherwise a plain solid white background with nothing else in it.",
+    "Composition: character and text fully inside the frame, centered, full body or upper body, generous margin on all sides for animation movement; nothing touches or is cut off by the image edges; landscape composition.",
+    `Background: one single flat solid color only — ${key.name} (${key.hex}) filling the entire background edge to edge, completely uniform. No gradient, no shadow, no floor, no scenery, no vignette, no texture, no other objects in the background. This solid background will be removed afterwards to make the sticker transparent.`,
+    `Do not use ${key.avoid} anywhere on the character, clothing, accessories, outlines or text lettering, so the background can be removed cleanly.`,
     "No watermark, no signature, no border frame, no extra characters, no extra text.",
   ]
     .filter(Boolean)
@@ -979,7 +1004,7 @@ export const Actions = {
           .select()
           .from(schema.stickers)
           .where(and(eq(schema.stickers.projectId, args.id), gt(schema.stickers.slot, args.stickerCount)));
-        const tailKeys = tail.map((s) => s.imageBlobKey).filter((k): k is string => Boolean(k));
+        const tailKeys = tail.flatMap((s) => [s.imageBlobKey, s.prevImageBlobKey]).filter((k): k is string => Boolean(k));
         // DB first (atomic, including pending-cleanup records for the
         // tail keys), blobs after commit, then a sweep for any blob a
         // concurrent upload switched in after the snapshot.
@@ -1035,7 +1060,7 @@ export const Actions = {
         .select()
         .from(schema.stickers)
         .where(eq(schema.stickers.projectId, args.id));
-      const keys = rows.map((s) => s.imageBlobKey).filter((k): k is string => Boolean(k));
+      const keys = rows.flatMap((s) => [s.imageBlobKey, s.prevImageBlobKey]).filter((k): k is string => Boolean(k));
       // LT-02: rows deleted atomically first; blobs after commit, tracked
       // in pending_blob_deletes if a delete fails.
       await db.batch([
@@ -1173,6 +1198,14 @@ export const Actions = {
               imageWidth: args.width,
               imageHeight: args.height,
               imageSize: bytes.length,
+              // Keep the replaced image as the restorable previous
+              // version (background removal saves through here too).
+              prevImageBlobKey: row.imageBlobKey,
+              prevImageName: row.imageName,
+              prevImageMime: row.imageMime,
+              prevImageWidth: row.imageWidth,
+              prevImageHeight: row.imageHeight,
+              prevImageSize: row.imageSize,
               updatedAt: nextTimestamp(row.updatedAt),
             })
             .where(
@@ -1217,8 +1250,11 @@ export const Actions = {
       } else if (head === undefined) {
         throw new Error("圖片已上傳，但無法確認檔案狀態，請重新整理確認，必要時重新上傳");
       }
-      // DB now points at the new blob; only then delete the old one.
-      if (row.imageBlobKey) await deleteBlobTracked(ctx, row.imageBlobKey);
+      // DB now points at the new blob and keeps the old one as the
+      // previous version; only the version before that is deleted.
+      if (row.prevImageBlobKey && row.prevImageBlobKey !== row.imageBlobKey) {
+        await deleteBlobTracked(ctx, row.prevImageBlobKey);
+      }
       ctx.invalidateQueries();
       return { ok: true, size: bytes.length };
     },
@@ -1237,7 +1273,21 @@ export const Actions = {
         .from(schema.stickers)
         .where(eq(schema.stickers.id, args.stickerId));
       if (!row) throw new Error("找不到貼圖格，可能已被刪除");
-      if (!row.imageBlobKey) return { ok: true };
+      if (!row.imageBlobKey && !row.prevImageBlobKey) return { ok: true };
+      if (!row.imageBlobKey) {
+        // Only a previous version remains; clear it the same way.
+        await db
+          .update(schema.stickers)
+          .set({
+            prevImageBlobKey: null, prevImageName: null, prevImageMime: null,
+            prevImageWidth: null, prevImageHeight: null, prevImageSize: null,
+            updatedAt: nextTimestamp(row.updatedAt),
+          })
+          .where(eq(schema.stickers.id, args.stickerId));
+        if (row.prevImageBlobKey) await deleteBlobTracked(ctx, row.prevImageBlobKey);
+        ctx.invalidateQueries();
+        return { ok: true };
+      }
       const oldKey = row.imageBlobKey;
       const newUpdatedAt = nextTimestamp(row.updatedAt);
       // LT-02/LT-06: clear the slot and any main/tab pointer to it in one
@@ -1252,6 +1302,12 @@ export const Actions = {
             imageWidth: null,
             imageHeight: null,
             imageSize: null,
+            prevImageBlobKey: null,
+            prevImageName: null,
+            prevImageMime: null,
+            prevImageWidth: null,
+            prevImageHeight: null,
+            prevImageSize: null,
             updatedAt: newUpdatedAt,
           })
           .where(and(eq(schema.stickers.id, args.stickerId), eq(schema.stickers.imageBlobKey, oldKey)))
@@ -1272,6 +1328,9 @@ export const Actions = {
           .returning(),
       ]);
       if (!updated[0]) throw new Error("這一格的圖片剛被其他人更換，請重新整理後再操作");
+      if (row.prevImageBlobKey && row.prevImageBlobKey !== oldKey) {
+        await deleteBlobTracked(ctx, row.prevImageBlobKey);
+      }
       await deleteBlobTracked(ctx, oldKey);
       ctx.invalidateQueries();
       return { ok: true };
@@ -1487,6 +1546,12 @@ export const Actions = {
             imageWidth: null,
             imageHeight: null,
             imageSize: generated.bytes,
+            prevImageBlobKey: sticker.imageBlobKey,
+            prevImageName: sticker.imageName,
+            prevImageMime: sticker.imageMime,
+            prevImageWidth: sticker.imageWidth,
+            prevImageHeight: sticker.imageHeight,
+            prevImageSize: sticker.imageSize,
             checks: JSON.stringify({ ...checks, drawn: true, textChecked: false }),
             updatedAt: nextTimestamp(sticker.updatedAt),
           })
@@ -1514,7 +1579,9 @@ export const Actions = {
         await deleteBlobTracked(ctx, generated.blobKey);
         throw new Error("這一格的圖片剛被其他人更換，生成結果已捨棄，請重新整理後再生成");
       }
-      if (sticker.imageBlobKey) await deleteBlobTracked(ctx, sticker.imageBlobKey);
+      if (sticker.prevImageBlobKey && sticker.prevImageBlobKey !== sticker.imageBlobKey) {
+        await deleteBlobTracked(ctx, sticker.prevImageBlobKey);
+      }
       ctx.invalidateQueries();
       return {
         ok: true,
@@ -1522,6 +1589,67 @@ export const Actions = {
         blobKey: generated.blobKey,
         imageUrl: await ctx.blobs.getUrl(generated.blobKey),
       };
+    },
+  }),
+
+  restorePreviousImage: defineAction({
+    description:
+      "Swaps a sticker slot's current image with its kept previous version (undoes background removal or a replace); swapping again redoes it.",
+    request: z.object({ stickerId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx);
+      await processPendingBlobDeletes(ctx);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.stickers)
+        .where(eq(schema.stickers.id, args.stickerId));
+      if (!row) throw new Error("找不到貼圖格，可能已被刪除");
+      if (!row.prevImageBlobKey) throw new Error("這一格沒有可還原的上一版圖片");
+      const newUpdatedAt = nextTimestamp(row.updatedAt);
+      const [updated] = await db.batch([
+        db
+          .update(schema.stickers)
+          .set({
+            imageBlobKey: row.prevImageBlobKey,
+            imageName: row.prevImageName,
+            imageMime: row.prevImageMime,
+            imageWidth: row.prevImageWidth,
+            imageHeight: row.prevImageHeight,
+            imageSize: row.prevImageSize,
+            prevImageBlobKey: row.imageBlobKey,
+            prevImageName: row.imageName,
+            prevImageMime: row.imageMime,
+            prevImageWidth: row.imageWidth,
+            prevImageHeight: row.imageHeight,
+            prevImageSize: row.imageSize,
+            updatedAt: newUpdatedAt,
+          })
+          .where(
+            and(
+              eq(schema.stickers.id, args.stickerId),
+              eq(schema.stickers.prevImageBlobKey, row.prevImageBlobKey),
+              row.imageBlobKey
+                ? eq(schema.stickers.imageBlobKey, row.imageBlobKey)
+                : isNull(schema.stickers.imageBlobKey),
+            ),
+          )
+          .returning(),
+        db
+          .update(schema.projects)
+          .set({ updatedAt: new Date() })
+          .where(
+            and(
+              eq(schema.projects.id, row.projectId),
+              sql`exists (select 1 from stickers where id = ${args.stickerId} and updated_at = ${newUpdatedAt.getTime()})`,
+            ),
+          )
+          .returning(),
+      ]);
+      if (!updated[0]) throw new Error("這一格的圖片剛被其他人更換，請重新整理後再操作");
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 

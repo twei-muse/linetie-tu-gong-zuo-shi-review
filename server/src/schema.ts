@@ -54,6 +54,14 @@ export const stickers = sqliteTable("stickers", {
   imageWidth: integer("image_width"),
   imageHeight: integer("image_height"),
   imageSize: integer("image_size"),
+  // Previous image version, kept so background removal (or a replace /
+  // regenerate) can be undone by swapping current <-> previous.
+  prevImageBlobKey: text("prev_image_blob_key"),
+  prevImageName: text("prev_image_name"),
+  prevImageMime: text("prev_image_mime"),
+  prevImageWidth: integer("prev_image_width"),
+  prevImageHeight: integer("prev_image_height"),
+  prevImageSize: integer("prev_image_size"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

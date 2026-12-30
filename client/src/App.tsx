@@ -17,6 +17,15 @@ import {
   parseCalibratedMsPerFrame,
   type AnimType,
 } from "./apng";
+import {
+  BG_TOLERANCE_DEFAULT,
+  BG_TOLERANCE_MAX,
+  BG_TOLERANCE_MIN,
+  imageUrlToCanvas,
+  removalUsable,
+  removeBackgroundFromUrl,
+  removeBackgroundPixels,
+} from "./removebg";
 
 type Project = ApiResponse<typeof api, "listProjects">["projects"][number];
 type ProjectDetail = NonNullable<ApiResponse<typeof api, "getProject">["project"]>;
@@ -66,7 +75,8 @@ function buildPrompt(project: ProjectDetail, sticker: Sticker): string {
     "要求：",
     "- 每張的角色長相、服裝、配色都要一致，不要換造型",
     "- 台詞文字和圖畫在同一張圖裡，繁體中文，每個字都要寫正確、清楚好讀",
-    "- 透明背景（PNG），角色置中，四周留一點空間給動畫位移",
+    "- 背景：單一純色（純洋紅 #FF00FF；角色本身有粉紅／洋紅色時改純綠 #00FF00）填滿整個背景，無漸層、無陰影、無場景；角色與文字完整在畫面內、不貼邊，四周留空間給動畫位移，上傳回工作室後用「去背」轉成透明",
+    "- 角色、服裝、文字不要用背景那個純色，避免去背時被一起去掉",
     "- 不要多餘文字、不要浮水印、不要簽名、不要邊框裝飾",
   ];
   return lines.join("\n");
@@ -689,6 +699,31 @@ async function measureAndRecordDimensions(
   }
 }
 
+/** Remove the solid background and save the transparent PNG back into
+ * the slot. Saving goes through uploadImage, so the pre-removal image
+ * is kept as the restorable previous version. Throws (keeping the
+ * original) when no usable background is found. */
+async function saveRemovedBackground(
+  stickerId: number,
+  slot: number,
+  imageUrl: string,
+  tolerance: number,
+): Promise<"removed" | "already"> {
+  const removed = await removeBackgroundFromUrl(imageUrl, tolerance);
+  if (removed.result.alreadyTransparent) return "already";
+  const file = new File([removed.blob], `去背-第${slot}格.png`, { type: "image/png" });
+  const { dataBase64 } = await fileToBase64(file);
+  await api.uploadImage({
+    stickerId,
+    dataBase64,
+    mimeType: "image/png",
+    name: file.name,
+    width: removed.width,
+    height: removed.height,
+  });
+  return "removed";
+}
+
 function formatDuration(totalSeconds: number): string {
   const rounded = Math.max(0, Math.round(totalSeconds));
   const minutes = Math.floor(rounded / 60);
@@ -730,6 +765,16 @@ function ReferencePanel({
     [],
   );
   const cancelRef = useRef(false);
+  const [bgTolerance, setBgTolerance] = useState(BG_TOLERANCE_DEFAULT);
+  const [bgRemoving, setBgRemoving] = useState<{
+    done: number;
+    total: number;
+    slot: number;
+  } | null>(null);
+  const [bgFailures, setBgFailures] = useState<
+    { stickerId: number; slot: number; message: string }[]
+  >([]);
+  const bgCancelRef = useRef(false);
 
   useEffect(() => {
     if (!descriptionDirty) setDescription(project.referenceDescription);
@@ -777,10 +822,81 @@ function ReferencePanel({
     }
   };
 
-  const generateOne = async (sticker: Sticker) => {
+  /** Generate one slot, then automatically remove the solid key-color
+   * background. Returns whether removal succeeded; on removal failure
+   * the generated image is kept as-is (never lost) and the caller
+   * reports it so the user can retry with the 去背 button. */
+  const generateOne = async (sticker: Sticker): Promise<boolean> => {
     const result = await api.generateStickerImage({ stickerId: sticker.id });
     await measureAndRecordDimensions(sticker.id, result.blobKey, result.imageUrl);
-    invalidate();
+    try {
+      await saveRemovedBackground(sticker.id, sticker.slot, result.imageUrl, bgTolerance);
+      invalidate();
+      return true;
+    } catch {
+      invalidate();
+      return false;
+    }
+  };
+
+  const removeBackgroundAll = async () => {
+    const targets = stickers.filter((st) => st.imageUrl);
+    if (targets.length === 0) {
+      notify("還沒有圖片可以去背，先生成或上傳圖片");
+      return;
+    }
+    bgCancelRef.current = false;
+    setBgFailures([]);
+    const failed: { stickerId: number; slot: number; message: string }[] = [];
+    let removed = 0;
+    let already = 0;
+    let done = 0;
+    for (const sticker of targets) {
+      if (bgCancelRef.current) break;
+      setBgRemoving({ done, total: targets.length, slot: sticker.slot });
+      try {
+        const outcome = await saveRemovedBackground(
+          sticker.id,
+          sticker.slot,
+          sticker.imageUrl ?? "",
+          bgTolerance,
+        );
+        if (outcome === "already") already += 1;
+        else removed += 1;
+        invalidate();
+      } catch (error) {
+        failed.push({
+          stickerId: sticker.id,
+          slot: sticker.slot,
+          message: error instanceof Error ? error.message : "去背失敗",
+        });
+        setBgFailures([...failed]);
+      }
+      done += 1;
+      setBgRemoving({ done, total: targets.length, slot: sticker.slot });
+    }
+    setBgRemoving(null);
+    notify(
+      `${bgCancelRef.current ? "一鍵去背已取消：" : "一鍵去背完成："}成功 ${removed} 格${
+        already ? `、已是透明跳過 ${already} 格` : ""
+      }${failed.length ? `、失敗 ${failed.length} 格保留原圖（下方可逐格重試，或調去背強度再試）` : ""}。去背前的版本都保留，可在單格裡還原上一版`,
+    );
+  };
+
+  const retryBgFailure = async (failure: { stickerId: number; slot: number }) => {
+    const sticker = stickers.find((st) => st.id === failure.stickerId);
+    if (!sticker?.imageUrl) return;
+    setBgRemoving({ done: 0, total: 1, slot: sticker.slot });
+    try {
+      await saveRemovedBackground(sticker.id, sticker.slot, sticker.imageUrl, bgTolerance);
+      setBgFailures((prev) => prev.filter((f) => f.stickerId !== failure.stickerId));
+      invalidate();
+      notify(`第 ${sticker.slot} 格去背完成`);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "去背失敗，已保留原圖");
+    } finally {
+      setBgRemoving(null);
+    }
   };
 
   const generateAll = async () => {
@@ -794,11 +910,13 @@ function ReferencePanel({
     setFailures([]);
     const failed: { stickerId: number; slot: number; message: string }[] = [];
     let done = 0;
+    let bgFailed = 0;
     for (const sticker of targets) {
       if (cancelRef.current) break;
       setGenerating({ done, total: targets.length, slot: sticker.slot, startedAt });
       try {
-        await generateOne(sticker);
+        const removedOk = await generateOne(sticker);
+        if (!removedOk) bgFailed += 1;
       } catch (error) {
         failed.push({
           stickerId: sticker.id,
@@ -812,12 +930,15 @@ function ReferencePanel({
     }
     setGenerating(null);
     const succeeded = done - failed.length;
+    const bgNote = bgFailed
+      ? `，其中 ${bgFailed} 格去背未成功、保留原圖（可用下方「一鍵去背全部」或單格去背重試）`
+      : "，已自動去背成透明背景";
     notify(
       cancelRef.current
-        ? `自動生成已取消：完成 ${succeeded} 格${failed.length ? `、失敗 ${failed.length} 格（下方可重試）` : ""}，進行中的那格若已完成會保留`
+        ? `自動生成已取消：完成 ${succeeded} 格${failed.length ? `、失敗 ${failed.length} 格（下方可重試）` : ""}${succeeded ? bgNote : ""}，進行中的那格若已完成會保留`
         : failed.length
-          ? `自動生成完成 ${succeeded} 格，失敗 ${failed.length} 格（下方可逐格重試）`
-          : `自動生成完成 ${succeeded} 格，記得逐格檢查文字正確與背景透明再匯出`,
+          ? `自動生成完成 ${succeeded} 格，失敗 ${failed.length} 格（下方可逐格重試）${succeeded ? bgNote : ""}`
+          : `自動生成完成 ${succeeded} 格${bgNote}，記得逐格檢查文字正確再匯出`,
     );
   };
 
@@ -826,9 +947,13 @@ function ReferencePanel({
     if (!sticker) return;
     setGenerating({ done: 0, total: 1, slot: sticker.slot, startedAt: Date.now() });
     try {
-      await generateOne(sticker);
+      const removedOk = await generateOne(sticker);
       setFailures((prev) => prev.filter((f) => f.stickerId !== failure.stickerId));
-      notify(`第 ${sticker.slot} 格重新生成完成`);
+      notify(
+        removedOk
+          ? `第 ${sticker.slot} 格重新生成完成，已自動去背`
+          : `第 ${sticker.slot} 格重新生成完成，但去背未成功、保留原圖，可用單格去背重試`,
+      );
     } catch (error) {
       notify(error instanceof Error ? error.message : "重新生成失敗");
     } finally {
@@ -863,7 +988,9 @@ function ReferencePanel({
       <p className="mt-1 text-sm text-[var(--dim)]">
         上傳角色參考照片，系統會分析角色特徵，再依每格台詞逐格生圖填回。
         生圖以特徵描述為準、不是原圖直接複製，長相盡量接近但不保證與照片完全一致；
-        文字可能有錯字、背景可能非透明，生成後請逐格人工檢查文字與背景，不滿意的單格重新生成。
+        文字可能有錯字，生成後請逐格人工檢查，不滿意的單格重新生成。
+        生成時會要求單一純色背景，生成後自動去背成透明（棋盤格預覽看得出透明）；
+        毛邊、淺色毛或文字貼邊可能留一點殘邊，去背前的版本會保留、可還原。
         上傳的參考照片會送交平台視覺模型分析角色特徵；AI 生成的貼圖送審時需申報 AI 使用。
       </p>
       <div className="mt-3 flex flex-wrap items-start gap-4">
@@ -1062,6 +1189,81 @@ function ReferencePanel({
             </ul>
           )}
         </div>
+      </div>
+      <div className="mt-4 border-t border-[var(--border)] pt-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h3 className="font-black">自動去背</h3>
+          <label className="flex min-w-0 flex-1 items-center gap-2 text-sm font-bold sm:max-w-xs" htmlFor="bg-tolerance-all">
+            <span className="shrink-0">去背強度 {bgTolerance}</span>
+            <input
+              id="bg-tolerance-all"
+              type="range"
+              min={BG_TOLERANCE_MIN}
+              max={BG_TOLERANCE_MAX}
+              value={bgTolerance}
+              disabled={!canWrite || bgRemoving !== null || generating !== null}
+              onChange={(e) => setBgTolerance(Number(e.target.value))}
+              className="min-w-0 flex-1 accent-[var(--accent)]"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={!canWrite || bgRemoving !== null || generating !== null || !stickers.some((st) => st.imageUrl)}
+            onClick={() => void removeBackgroundAll()}
+            className="rounded-xl bg-[var(--accent)] px-4 py-2 font-black text-[var(--on-accent)] disabled:opacity-40"
+          >
+            {bgRemoving
+              ? `去背中 ${bgRemoving.done}/${bgRemoving.total}（第 ${bgRemoving.slot} 格）…`
+              : "一鍵去背全部"}
+          </button>
+          {bgRemoving && (
+            <button
+              type="button"
+              onClick={() => {
+                bgCancelRef.current = true;
+                notify("將在目前這格完成後停止去背");
+              }}
+              className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black text-[var(--coral)]"
+            >
+              取消去背
+            </button>
+          )}
+        </div>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          對已有圖片的格子逐格去除純色背景轉成透明；已是透明的會跳過，失敗的保留原圖。
+          強度越高去得越乾淨，但太高可能吃到淺色毛邊；單格可進格子裡調強度即時預覽再套用。
+          去背前的版本會保留，在單格裡可「還原上一版」。
+        </p>
+        {bgRemoving && (
+          <div className="mt-2" role="status" aria-label={`去背進度 ${bgRemoving.done}/${bgRemoving.total}`}>
+            <ProgressBar
+              label={`去背中 ${bgRemoving.done}/${bgRemoving.total}・第 ${bgRemoving.slot} 格`}
+              value={bgRemoving.total ? bgRemoving.done / bgRemoving.total : 0}
+            />
+          </div>
+        )}
+        {bgFailures.length > 0 && (
+          <ul className="mt-2 space-y-1">
+            {bgFailures.map((failure) => (
+              <li
+                key={failure.stickerId}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-sm"
+              >
+                <span className="min-w-0 break-words font-bold text-[var(--coral)]">
+                  第 {failure.slot} 格去背失敗：{failure.message}
+                </span>
+                <button
+                  type="button"
+                  disabled={bgRemoving !== null || generating !== null || !canWrite}
+                  onClick={() => void retryBgFailure(failure)}
+                  className="shrink-0 rounded-full bg-[var(--surface)] px-3 py-1 font-black disabled:opacity-50"
+                >
+                  重試去背
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     </section>
   );
@@ -1297,6 +1499,11 @@ function StickerEditor({
   const [downloading, setDownloading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const [bgTolerance, setBgTolerance] = useState(BG_TOLERANCE_DEFAULT);
+  const [bgPreviewUrl, setBgPreviewUrl] = useState<string | null>(null);
+  const [bgPreviewNote, setBgPreviewNote] = useState("");
+  const [bgBusy, setBgBusy] = useState(false);
+  const bgSourceRef = useRef<{ url: string; data: ImageData } | null>(null);
 
   const draft: Sticker = { ...sticker, phrase, expression, animType, intensity, frames, seconds, loops, note, checks };
   const timingError = seconds * loops > 4;
@@ -1312,6 +1519,91 @@ function StickerEditor({
     document.addEventListener("paste", onPaste);
     return () => document.removeEventListener("paste", onPaste);
   }, [sticker.id, onDropFiles]);
+
+  // Live background-removal preview: reprocess a downscaled copy
+  // whenever the image or the tolerance slider changes.
+  useEffect(() => {
+    if (!sticker.imageUrl) {
+      setBgPreviewUrl(null);
+      setBgPreviewNote("");
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          if (bgSourceRef.current?.url !== sticker.imageUrl) {
+            const canvas = await imageUrlToCanvas(sticker.imageUrl ?? "", 640);
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            if (!ctx) return;
+            bgSourceRef.current = {
+              url: sticker.imageUrl ?? "",
+              data: ctx.getImageData(0, 0, canvas.width, canvas.height),
+            };
+          }
+          const source = bgSourceRef.current;
+          if (!source || cancelled) return;
+          const copy = new ImageData(
+            new Uint8ClampedArray(source.data.data),
+            source.data.width,
+            source.data.height,
+          );
+          const result = removeBackgroundPixels(copy.data, copy.width, copy.height, bgTolerance);
+          const canvas = document.createElement("canvas");
+          canvas.width = copy.width;
+          canvas.height = copy.height;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return;
+          ctx.putImageData(copy, 0, 0);
+          const blob = await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob(resolve, "image/png"),
+          );
+          if (!blob || cancelled) return;
+          setBgPreviewUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return URL.createObjectURL(blob);
+          });
+          const usable = removalUsable(result);
+          setBgPreviewNote(
+            result.alreadyTransparent
+              ? "這張圖已是透明背景，不需要去背"
+              : usable.ok
+                ? `預覽：背景約 ${Math.round(result.stats.transparentRatio * 100)}% 會變透明，確認邊緣乾淨後按「套用去背」`
+                : `預覽警告：${usable.reason ?? "去背效果不佳"}（套用會被擋下、保留原圖）`,
+          );
+        } catch {
+          if (!cancelled) setBgPreviewNote("去背預覽產生失敗，可直接按「套用去背」試試，失敗會保留原圖");
+        }
+      })();
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [sticker.imageUrl, bgTolerance]);
+
+  const applyBackgroundRemoval = async () => {
+    if (!sticker.imageUrl) return;
+    setBgBusy(true);
+    try {
+      const outcome = await saveRemovedBackground(
+        sticker.id,
+        sticker.slot,
+        sticker.imageUrl,
+        bgTolerance,
+      );
+      invalidate();
+      notify(
+        outcome === "already"
+          ? "這張圖已是透明背景，不需要去背"
+          : `第 ${sticker.slot} 格去背完成，已轉成透明背景（可還原上一版）`,
+      );
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "去背失敗，已保留原圖");
+    } finally {
+      setBgBusy(false);
+    }
+  };
 
   const save = useMutation({
     mutationFn: () =>
@@ -1436,8 +1728,18 @@ function StickerEditor({
                   .generateStickerImage({ stickerId: sticker.id })
                   .then(async (result) => {
                     await measureAndRecordDimensions(sticker.id, result.blobKey, result.imageUrl);
+                    let removedOk = true;
+                    try {
+                      await saveRemovedBackground(sticker.id, sticker.slot, result.imageUrl, bgTolerance);
+                    } catch {
+                      removedOk = false;
+                    }
                     invalidate();
-                    notify(`第 ${sticker.slot} 格已自動生成，記得檢查文字正確與背景透明`);
+                    notify(
+                      removedOk
+                        ? `第 ${sticker.slot} 格已自動生成並去背成透明，記得檢查文字正確`
+                        : `第 ${sticker.slot} 格已自動生成，但去背未成功、保留原圖，可用下方去背調整強度重試`,
+                    );
                   })
                   .catch((error: unknown) =>
                     notify(error instanceof Error ? error.message : "生成失敗，請重試"),
@@ -1460,6 +1762,81 @@ function StickerEditor({
             )}
           </div>
         </div>
+
+        {/* Background removal */}
+        {sticker.imageUrl && (
+          <div className="rounded-2xl bg-[var(--bg)] p-3">
+            <h3 className="font-black">去背（純色背景 → 透明）</h3>
+            <div className="mt-2 grid gap-3 sm:grid-cols-2">
+              <div className="checkerboard flex aspect-[320/270] items-center justify-center overflow-hidden rounded-xl">
+                {bgPreviewUrl ? (
+                  <img
+                    src={bgPreviewUrl}
+                    alt={`第 ${sticker.slot} 格去背預覽`}
+                    className="max-h-full max-w-full object-contain"
+                    draggable={false}
+                  />
+                ) : (
+                  <span className="px-3 text-center text-sm font-bold text-[var(--dim)]">去背預覽產生中…</span>
+                )}
+              </div>
+              <div>
+                <label className={labelClass} htmlFor="bg-tolerance-slot">
+                  去背強度（{bgTolerance}）
+                </label>
+                <input
+                  id="bg-tolerance-slot"
+                  type="range"
+                  min={BG_TOLERANCE_MIN}
+                  max={BG_TOLERANCE_MAX}
+                  value={bgTolerance}
+                  disabled={!canWrite || bgBusy}
+                  onChange={(e) => setBgTolerance(Number(e.target.value))}
+                  className="w-full accent-[var(--accent)]"
+                />
+                <p className="mt-1 text-sm text-[var(--dim)]">
+                  強度越高去得越乾淨，太高可能吃到淺色毛邊；毛邊、淺色毛、文字貼邊可能留殘邊。
+                  調整時左邊即時預覽，確認後再套用；失敗會保留原圖。
+                </p>
+                {bgPreviewNote && (
+                  <p className="mt-1 text-sm font-bold text-[var(--dim)]" role="status">{bgPreviewNote}</p>
+                )}
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={!canWrite || bgBusy || generating || uploading}
+                    onClick={() => void applyBackgroundRemoval()}
+                    className="rounded-xl bg-[var(--accent)] px-4 py-2 font-black text-[var(--on-accent)] disabled:opacity-50"
+                  >
+                    {bgBusy ? "去背中…" : "套用去背"}
+                  </button>
+                  {sticker.hasPreviousImage && (
+                    <button
+                      type="button"
+                      disabled={!canWrite || bgBusy}
+                      onClick={() => {
+                        setBgBusy(true);
+                        void api
+                          .restorePreviousImage({ stickerId: sticker.id })
+                          .then(() => {
+                            invalidate();
+                            notify(`第 ${sticker.slot} 格已還原上一版圖片（再按一次可換回來）`);
+                          })
+                          .catch((error: unknown) =>
+                            notify(error instanceof Error ? error.message : "還原失敗"),
+                          )
+                          .finally(() => setBgBusy(false));
+                      }}
+                      className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black disabled:opacity-50"
+                    >
+                      還原上一版
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Fields */}
         <fieldset disabled={!canWrite} className="grid gap-4 sm:grid-cols-2">
