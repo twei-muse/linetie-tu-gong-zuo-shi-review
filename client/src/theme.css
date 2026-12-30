@@ -1,0 +1,112 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #eef5ee;
+  --surface: #ffffff;
+  --surface-alt: #e3efe3;
+  --text: #14231b;
+  --dim: #5c6f62;
+  --border: #cfe0d2;
+  --accent: #06c755;
+  --accent-deep: #04963f;
+  --on-accent: #ffffff;
+  --amber: #ffb020;
+  --coral: #e5484d;
+  --radius: 16px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1510;
+    --surface: #182219;
+    --surface-alt: #1f2d21;
+    --text: #eaf4ec;
+    --dim: #9db3a4;
+    --border: #2c4032;
+    --accent: #06c755;
+    --accent-deep: #2ee06f;
+    --on-accent: #06280f;
+    --amber: #ffb020;
+    --coral: #ff6b6f;
+  }
+}
+
+body {
+  font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}
+
+.checkerboard {
+  background-image:
+    linear-gradient(45deg, #c9d4cb 25%, transparent 25%),
+    linear-gradient(-45deg, #c9d4cb 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #c9d4cb 75%),
+    linear-gradient(-45deg, transparent 75%, #c9d4cb 75%);
+  background-color: #f4f7f4;
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+@keyframes sticker-bounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(calc(var(--amp, 14px) * -1)); }
+}
+@keyframes sticker-sway {
+  0%, 100% { transform: rotate(calc(var(--deg, 6deg) * -1)); }
+  50% { transform: rotate(var(--deg, 6deg)); }
+}
+@keyframes sticker-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(var(--scale-to, 1.08)); }
+}
+@keyframes sticker-slide {
+  0%, 100% { transform: translateX(calc(var(--amp, 16px) * -1)); }
+  50% { transform: translateX(var(--amp, 16px)); }
+}
+@keyframes sticker-spin {
+  0%, 100% { transform: rotate(calc(var(--deg, 14deg) * -1)) translateY(0); }
+  50% { transform: rotate(var(--deg, 14deg)) translateY(calc(var(--amp, 8px) * -1)); }
+}
+
+.sticker-anim {
+  transform-origin: 50% 92%;
+  will-change: transform;
+}
+.sticker-anim[data-playing="false"] {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sticker-anim {
+    animation: none !important;
+  }
+}

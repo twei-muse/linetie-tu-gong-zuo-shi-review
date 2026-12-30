@@ -1,0 +1,8 @@
+{
+  "description": "A LINE animated sticker studio for planning phrases, uploading sticker images, previewing APNG animations, checking LINE specifications, and exporting a submission ZIP.",
+  "entry": "client/dist/index.html",
+  "name": "line貼圖工作室",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "linetie-tu-gong-zuo-shi"
+}

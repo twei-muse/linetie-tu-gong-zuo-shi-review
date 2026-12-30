@@ -1,0 +1,343 @@
+// Real APNG encoder + ZIP writer, all client-side.
+// APNG structure: signature, IHDR, acTL, fcTL+IDAT (frame 0, also the
+// default image), then fcTL+fdAT for every following frame, IEND.
+
+export type AnimType = "bounce" | "sway" | "pulse" | "slide" | "spin";
+
+export interface AnimSettings {
+  animType: AnimType;
+  intensity: number; // 1..10
+  frames: number; // 5..20
+  seconds: number; // 1..4
+  loops: number; // 1..4, seconds*loops<=4
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+export function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = (CRC_TABLE[(crc ^ (bytes[i] ?? 0)) & 0xff] ?? 0) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function u32be(value: number): Uint8Array {
+  return new Uint8Array([(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff]);
+}
+function u16be(value: number): Uint8Array {
+  return new Uint8Array([(value >>> 8) & 0xff, value & 0xff]);
+}
+function ascii(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+function concat(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function chunk(type: string, data: Uint8Array): Uint8Array {
+  const typeBytes = ascii(type);
+  const crc = crc32(concat([typeBytes, data]));
+  return concat([u32be(data.length), typeBytes, data, u32be(crc)]);
+}
+
+interface PngParts {
+  ihdr: Uint8Array;
+  idat: Uint8Array; // concatenated IDAT payloads
+}
+
+function parsePng(bytes: Uint8Array): PngParts {
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== signature[i]) throw new Error("不是有效的 PNG 資料");
+  }
+  let ihdr: Uint8Array | null = null;
+  const idatParts: Uint8Array[] = [];
+  let offset = 8;
+  while (offset + 8 <= bytes.length) {
+    const length =
+      ((bytes[offset] ?? 0) << 24) |
+      ((bytes[offset + 1] ?? 0) << 16) |
+      ((bytes[offset + 2] ?? 0) << 8) |
+      (bytes[offset + 3] ?? 0);
+    const type = String.fromCharCode(
+      bytes[offset + 4] ?? 0,
+      bytes[offset + 5] ?? 0,
+      bytes[offset + 6] ?? 0,
+      bytes[offset + 7] ?? 0,
+    );
+    const data = bytes.slice(offset + 8, offset + 8 + length);
+    if (type === "IHDR") ihdr = data;
+    if (type === "IDAT") idatParts.push(data);
+    offset += 12 + length;
+    if (type === "IEND") break;
+  }
+  if (!ihdr || idatParts.length === 0) throw new Error("PNG 缺少 IHDR 或 IDAT");
+  return { ihdr, idat: concat(idatParts) };
+}
+
+/** Motion transform for frame phase t in [0,1). Returns canvas-space offsets. */
+export function motionAt(settings: AnimSettings, t: number) {
+  const k = settings.intensity / 5; // 1 = default strength
+  const wave = Math.sin(2 * Math.PI * t);
+  switch (settings.animType) {
+    case "bounce":
+      return { x: 0, y: -16 * k * (0.5 - 0.5 * Math.cos(2 * Math.PI * t)), rotate: 0, scale: 1 };
+    case "sway":
+      return { x: 0, y: 0, rotate: (7 * k * wave * Math.PI) / 180, scale: 1 };
+    case "pulse":
+      return { x: 0, y: 0, rotate: 0, scale: 1 + 0.07 * k * wave };
+    case "slide":
+      return { x: 20 * k * wave, y: 0, rotate: 0, scale: 1 };
+    case "spin":
+      return {
+        x: 0,
+        y: -6 * k * (0.5 - 0.5 * Math.cos(2 * Math.PI * t)),
+        rotate: (16 * k * wave * Math.PI) / 180,
+        scale: 1 + 0.03 * k * wave,
+      };
+  }
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("圖片載入失敗"));
+    img.src = src;
+  });
+}
+
+async function imageFromUrl(url: string): Promise<HTMLImageElement> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("圖片下載失敗");
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    return await loadImage(objectUrl);
+  } finally {
+    // Keep the object URL alive until draw completes; callers draw right
+    // after, so revoke on a delay instead of immediately.
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
+  }
+}
+
+/** Draw one animation frame onto a transparent canvas of w×h. */
+function drawFrame(
+  img: HTMLImageElement,
+  w: number,
+  h: number,
+  settings: AnimSettings,
+  t: number,
+): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("無法建立畫布");
+  ctx.clearRect(0, 0, w, h);
+  // Reserve headroom/side room so motion never clips the artwork.
+  const padX = Math.round(w * 0.09);
+  const padTop = Math.round(h * 0.11);
+  const padBottom = Math.round(h * 0.03);
+  const boxW = w - padX * 2;
+  const boxH = h - padTop - padBottom;
+  const fit = Math.min(boxW / img.naturalWidth, boxH / img.naturalHeight);
+  const drawW = img.naturalWidth * fit;
+  const drawH = img.naturalHeight * fit;
+  const cx = w / 2;
+  const baseY = padTop + boxH; // bottom of the fit box
+  const m = motionAt(settings, t);
+  const scaleX = w / 320;
+  const scaleY = h / 270;
+  ctx.translate(cx + m.x * scaleX, baseY + m.y * scaleY);
+  ctx.rotate(m.rotate);
+  ctx.scale(m.scale, m.scale);
+  ctx.drawImage(img, -drawW / 2, -drawH, drawW, drawH);
+  return canvas;
+}
+
+function canvasPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(async (blob) => {
+      if (!blob) {
+        reject(new Error("PNG 產生失敗"));
+        return;
+      }
+      resolve(new Uint8Array(await blob.arrayBuffer()));
+    }, "image/png");
+  });
+}
+
+/** Build a real APNG (extension .png) from a source image URL. */
+export async function buildApng(
+  imageUrl: string,
+  w: number,
+  h: number,
+  settings: AnimSettings,
+): Promise<Blob> {
+  const img = await imageFromUrl(imageUrl);
+  const frames: PngParts[] = [];
+  for (let i = 0; i < settings.frames; i++) {
+    const t = i / settings.frames;
+    const canvas = drawFrame(img, w, h, settings, t);
+    frames.push(parsePng(await canvasPngBytes(canvas)));
+  }
+  const first = frames[0];
+  if (!first) throw new Error("沒有畫格");
+  const parts: Uint8Array[] = [];
+  parts.push(new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]));
+  parts.push(chunk("IHDR", first.ihdr));
+  parts.push(chunk("acTL", concat([u32be(settings.frames), u32be(settings.loops)])));
+  let seq = 0;
+  const fcTL = () => {
+    const data = concat([
+      u32be(seq++),
+      u32be(w),
+      u32be(h),
+      u32be(0),
+      u32be(0),
+      u16be(settings.seconds), // delay numerator
+      u16be(settings.frames), // delay denominator -> seconds/frames each
+      new Uint8Array([0, 0]), // dispose: none, blend: source
+    ]);
+    return chunk("fcTL", data);
+  };
+  parts.push(fcTL());
+  parts.push(chunk("IDAT", first.idat));
+  for (let i = 1; i < frames.length; i++) {
+    const frame = frames[i];
+    if (!frame) continue;
+    parts.push(fcTL());
+    parts.push(chunk("fdAT", concat([u32be(seq++), frame.idat])));
+  }
+  parts.push(chunk("IEND", new Uint8Array(0)));
+  const bytes = concat(parts);
+  return new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" });
+}
+
+/** Static PNG fitted into w×h transparent canvas (tab image). */
+export async function buildStaticPng(imageUrl: string, w: number, h: number): Promise<Blob> {
+  const img = await imageFromUrl(imageUrl);
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("無法建立畫布");
+  const pad = Math.round(Math.min(w, h) * 0.04);
+  const fit = Math.min((w - pad * 2) / img.naturalWidth, (h - pad * 2) / img.naturalHeight);
+  const drawW = img.naturalWidth * fit;
+  const drawH = img.naturalHeight * fit;
+  ctx.drawImage(img, (w - drawW) / 2, (h - drawH) / 2, drawW, drawH);
+  const bytes = await canvasPngBytes(canvas);
+  return new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" });
+}
+
+// --- ZIP (stored entries; PNG data is already compressed) ---
+
+export interface ZipEntry {
+  name: string;
+  blob: Blob;
+}
+
+export async function buildZip(entries: ZipEntry[]): Promise<Blob> {
+  const now = new Date();
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((now.getFullYear() - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0xf) << 5) | (now.getDate() & 0x1f);
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+  const u16le = (v: number) => new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
+  const u32le = (v: number) =>
+    new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+  for (const entry of entries) {
+    const data = new Uint8Array(await entry.blob.arrayBuffer());
+    const nameBytes = ascii(entry.name);
+    const crc = crc32(data);
+    const local = concat([
+      u32le(0x04034b50),
+      u16le(20),
+      u16le(0x0800), // UTF-8 filename flag
+      u16le(0), // stored
+      u16le(dosTime),
+      u16le(dosDate),
+      u32le(crc),
+      u32le(data.length),
+      u32le(data.length),
+      u16le(nameBytes.length),
+      u16le(0),
+      nameBytes,
+    ]);
+    localParts.push(local, data);
+    centralParts.push(
+      concat([
+        u32le(0x02014b50),
+        u16le(20),
+        u16le(20),
+        u16le(0x0800),
+        u16le(0),
+        u16le(dosTime),
+        u16le(dosDate),
+        u32le(crc),
+        u32le(data.length),
+        u32le(data.length),
+        u16le(nameBytes.length),
+        u16le(0),
+        u16le(0),
+        u16le(0),
+        u16le(0),
+        u32le(0),
+        u32le(offset),
+        nameBytes,
+      ]),
+    );
+    offset += local.length + data.length;
+  }
+  const central = concat(centralParts);
+  const end = concat([
+    u32le(0x06054b50),
+    u16le(0),
+    u16le(0),
+    u16le(entries.length),
+    u16le(entries.length),
+    u32le(central.length),
+    u32le(offset),
+    u16le(0),
+  ]);
+  const bytes = concat([...localParts, central, end]);
+  return new Blob([bytes.buffer as ArrayBuffer], { type: "application/zip" });
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+export function formatBytes(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(0)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+}
