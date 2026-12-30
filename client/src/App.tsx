@@ -1361,7 +1361,7 @@ function ExportTab({
       if (e instanceof DOMException && e.name === "AbortError") {
         const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
         notify(
-          `匯出已取消，不會產生檔案（數字為取消前已完成的部分，極快取消可能為 0）：已產生 ${done}/${total} 檔（${framesDone} 格畫面，耗時 ${elapsed} 秒）已捨棄，清單未更新；「上次耗時」維持前一次完成的紀錄`,
+          `匯出已取消，不會產生檔案（數字為取消前已完成的部分，極快取消可能為 0，代表還沒完成任何一檔就取消）：已產生 ${done}/${total} 檔（${framesDone} 格畫面，耗時 ${elapsed} 秒）已捨棄，清單未更新；「上次耗時」維持前一次完成的紀錄`,
         );
       } else {
         notify(e instanceof Error ? e.message : "匯出產生失敗");
@@ -1452,7 +1452,7 @@ function ExportTab({
     } catch (e) {
       notify(
         e instanceof DOMException && e.name === "AbortError"
-          ? `打包已取消，不會下載 ZIP（數字為取消前已完成的部分，極快取消可能為 0）：已打包 ${doneCount}/${entries.length} 檔，快取保留可直接重試；「上次耗時」維持前一次完成的紀錄`
+          ? `打包已取消，不會下載 ZIP（數字為取消前已完成的部分，極快取消可能為 0，代表還沒完成任何一檔就取消）：已打包 ${doneCount}/${entries.length} 檔，快取保留可直接重試；「上次耗時」維持前一次完成的紀錄`
           : e instanceof Error
             ? e.message
             : "打包失敗",
@@ -1560,7 +1560,7 @@ function ExportTab({
             約 {estLowSec}–{estHighSec} 秒
             {calibratedMsPerFrame
               ? borrowedCalibration
-                ? `（原圖大小接近平塗／複雜分界，借用這台裝置${complexSources ? "平塗圖" : "複雜圖"}校準，區間已加寬）`
+                ? `（原圖大小接近平塗／複雜分界，借用這台裝置${complexSources ? "平塗圖" : "複雜圖"}校準，區間較寬、僅供參考）`
                 : `（已依這台裝置${complexSources ? "複雜圖" : "平塗圖"}上次實際耗時校準）`
               : "（首次以桌面模擬加保守係數估計，真機可能更久；完成一次後會以實際耗時校準下次預估）"}
             。複雜度以原圖平均大小粗估、可能低估，預估僅供參考。
