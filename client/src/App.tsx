@@ -127,15 +127,18 @@ async function headerDimensions(file: File): Promise<{ width: number; height: nu
     return { width: u32be(16), height: u32be(20) };
   }
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8) {
+    // Walk JPEG segments with small slice reads so a large EXIF block
+    // before SOF does not defeat the pixel pre-check (W-LT5-02).
     let offset = 2;
-    while (offset + 9 < buf.length) {
-      if (buf[offset] !== 0xff) return null;
-      const marker = buf[offset + 1] ?? 0;
-      const length = ((buf[offset + 2] ?? 0) << 8) | (buf[offset + 3] ?? 0);
+    for (let guard = 0; guard < 64 && offset + 9 <= file.size; guard++) {
+      const head = new Uint8Array(await file.slice(offset, offset + 9).arrayBuffer());
+      if (head[0] !== 0xff) return null;
+      const marker = head[1] ?? 0;
+      const length = ((head[2] ?? 0) << 8) | (head[3] ?? 0);
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
         return {
-          height: ((buf[offset + 5] ?? 0) << 8) | (buf[offset + 6] ?? 0),
-          width: ((buf[offset + 7] ?? 0) << 8) | (buf[offset + 8] ?? 0),
+          height: ((head[5] ?? 0) << 8) | (head[6] ?? 0),
+          width: ((head[7] ?? 0) << 8) | (head[8] ?? 0),
         };
       }
       if (length < 2) return null;
@@ -189,7 +192,13 @@ async function fileToUpload(file: File) {
     }
   }
   if (!width || !height) throw new Error("無法讀取圖片尺寸，檔案可能已損壞");
-  if (header && (header.width !== width || header.height !== height)) {
+  if (
+    header &&
+    !(
+      (header.width === width && header.height === height) ||
+      (header.width === height && header.height === width)
+    )
+  ) {
     throw new Error("圖片檔頭尺寸與實際解碼不一致，檔案可能已損壞");
   }
   if (width * height > 25_000_000) {
@@ -1231,6 +1240,9 @@ function ExportTab({
     stickers: stickers.map((s) => [s.slot, s.imageUrl, s.animType, s.intensity, s.frames, s.seconds, s.loops]),
   });
   const stale = entries !== null && signature !== generatedSignature;
+  useEffect(() => {
+    if (stale) blobCacheRef.current.clear();
+  }, [stale]);
   const oversize = (entries ?? []).filter((e) => e.size > ONE_MB);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
 
@@ -1348,6 +1360,7 @@ function ExportTab({
     try {
       const blob = await regenerate(entry, controller.signal);
       downloadBlob(blob, entry.name);
+      blobCacheRef.current.delete(entry.name);
       notify(`${entry.name} 已下載（${formatBytes(blob.size)}）`);
     } catch (e) {
       notify(e instanceof Error ? e.message : "下載失敗");
@@ -1369,6 +1382,7 @@ function ExportTab({
         setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name}` });
         const blob = await regenerate(entry, controller.signal);
         await builder.add(entry.name, blob, controller.signal);
+        blobCacheRef.current.delete(entry.name);
         doneCount += 1;
         setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name} 完成` });
       }

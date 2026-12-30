@@ -84,3 +84,10 @@ bun run typecheck
 - 圖片驗證：client 上傳前先讀檔頭尺寸（PNG IHDR／JPEG SOF／WebP）擋超過 2500 萬像素，再解碼並比對檔頭與實際尺寸一致，ImageBitmap 用後 close。server PNG 驗證補 filter byte（0..4，含 Adam7 逐列）與 PLTE 完整性（長度、colorType 3 必須有 PLTE）；JPEG／WebP server 仍為結構驗證、非完整像素解碼（限制同 W-LT3 備註）。
 - 匯出：產物快取至 ZIP 下載後釋放，避免清單與打包各編碼一遍（取代 W-LT3「逐檔即時重產、峰值約一張 APNG」做法）；ZipBuilder parts 保留 entry blob 引用直到 finish（Blob 可能落盤），峰值約整組 ZIP 大小。快取未命中而重產時會再驗單檔 ≤1MB 並同步更新清單大小 metadata。24 張真機耗時未實測。
 - 唯讀（view/use）可以瀏覽與匯出下載（單檔 APNG／ZIP），不可新增、修改、刪除或上傳；寫入只允許 owner/edit，server 逐一檢查。
+
+## 行為備註（W-LT5-01~04 修正）
+
+- 清理雙失敗訊息不暴露 blob key，註明主操作已完成與待清理數量。
+- JPEG 檔頭以分段 slice 掃描找 SOF（大 EXIF 不跳過像素預檢）；EXIF 旋轉寬高互換視為一致，不誤拒。
+- Migration 0006 修復非法 JSON 的 checks／submission；0003／0005 合併加 json_valid 守衛，非法 JSON 不使 migration 失敗。
+- 匯出快取單檔下載後釋放該檔、清單 stale 時整組失效；24 張真機記憶體耗時未實測。

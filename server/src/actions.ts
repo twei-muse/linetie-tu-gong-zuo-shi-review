@@ -156,7 +156,7 @@ async function deleteBlobTracked(ctx: Ctx, key: string) {
       .delete(schema.pendingBlobDeletes)
       .where(eq(schema.pendingBlobDeletes.blobKey, key))
       .catch(() => undefined);
-  } catch (deleteError) {
+  } catch {
     try {
       await ctx
         .db<typeof schema>()
@@ -166,9 +166,7 @@ async function deleteBlobTracked(ctx: Ctx, key: string) {
     } catch {
       // W-LT2-01: never swallow a double failure silently.
       throw new Error(
-        `舊圖片清理失敗且無法記錄待清理清單（${key}），請稍後再操作一次觸發清理：${
-          deleteError instanceof Error ? deleteError.message : "未知錯誤"
-        }`,
+        "主操作已完成，但 1 個舊圖片清理失敗且無法記錄待清理，可能留下孤兒檔案，稍後操作會自動再掃描清理",
       );
     }
   }
