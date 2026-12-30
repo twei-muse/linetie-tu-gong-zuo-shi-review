@@ -186,31 +186,39 @@ async function sweepProjectBlobs(ctx: Ctx, projectId: number) {
     .from(schema.stickers)
     .where(eq(schema.stickers.projectId, projectId));
   const referenced = new Set(remaining.map((r) => r.key).filter(Boolean));
-  const listed = await ctx.blobs.list(`stickers/${projectId}/`).catch(() => []);
+  // W-LT3-01: list/insert failures are surfaced, never swallowed, so an
+  // untracked orphan cannot hide behind a successful-looking delete.
+  const listed = await ctx.blobs.list(`stickers/${projectId}/`);
+  const failed: string[] = [];
   for (const item of listed) {
     if (!referenced.has(item.key)) {
-      await db
-        .insert(schema.pendingBlobDeletes)
-        .values({ blobKey: item.key })
-        .onConflictDoNothing()
-        .catch(() => undefined);
+      try {
+        await db
+          .insert(schema.pendingBlobDeletes)
+          .values({ blobKey: item.key })
+          .onConflictDoNothing();
+      } catch {
+        failed.push(item.key);
+      }
     }
+  }
+  if (failed.length > 0) {
+    throw new Error(`舊圖片清理記錄失敗（${failed.join("、")}），可能留下孤兒檔案，請稍後再操作一次`);
   }
 }
 
 async function processPendingBlobDeletes(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
   // Grace period: a sweep candidate may belong to an upload still in
-  // flight; only delete records older than two minutes, by which time
-  // the upload has either referenced the blob (recheck below protects
-  // it) or failed and compensated.
-  const cutoff = new Date(Date.now() - 120_000);
+  // flight; only delete records older than one minute. Uploads also
+  // re-verify/re-put their blob after the DB switch, so even a cleanup
+  // that lands mid-upload cannot leave a dangling reference.
+  const cutoff = new Date(Date.now() - 60_000);
   const rows = await db
     .select()
     .from(schema.pendingBlobDeletes)
     .where(lt(schema.pendingBlobDeletes.createdAt, cutoff))
-    .limit(20)
-    .catch(() => []);
+    .limit(20);
   for (const row of rows) {
     // Never delete a blob a sticker currently references (it may have
     // become live again after being recorded as a sweep candidate).
@@ -383,23 +391,47 @@ async function validateImageStructure(
       idat.set(part, pos);
       pos += part.length;
     }
-    let inflated: Uint8Array;
+    // W-LT3-03: stream the inflate and abort as soon as output exceeds
+    // the exact expected size (Adam7 passes for interlaced), so a
+    // high-ratio IDAT cannot expand unbounded in server memory. Chunks
+    // are counted, not retained.
+    const channels = colorType === 0 || colorType === 3 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : 4;
+    const rowBytesFor = (w: number) => Math.ceil((w * channels * bitDepth) / 8);
+    let expected: number;
+    if (interlace === 0) {
+      expected = dims.height * (1 + rowBytesFor(dims.width));
+    } else {
+      const passes: [number, number, number, number][] = [
+        [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4],
+        [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
+      ];
+      expected = 0;
+      for (const [x0, y0, dx, dy] of passes) {
+        const pw = dims.width > x0 ? Math.ceil((dims.width - x0) / dx) : 0;
+        const ph = dims.height > y0 ? Math.ceil((dims.height - y0) / dy) : 0;
+        if (pw > 0 && ph > 0) expected += ph * (1 + rowBytesFor(pw));
+      }
+    }
+    let inflatedLength = 0;
     try {
       const stream = new Blob([idat.buffer as ArrayBuffer])
         .stream()
         .pipeThrough(new DecompressionStream("deflate"));
-      inflated = new Uint8Array(await new Response(stream).arrayBuffer());
-    } catch {
+      const reader = stream.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        inflatedLength += value?.length ?? 0;
+        if (inflatedLength > expected) {
+          await reader.cancel().catch(() => undefined);
+          fail();
+        }
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("圖片內容損壞")) throw error;
       fail();
-      return;
     }
-    if (interlace === 0) {
-      const channels = colorType === 0 || colorType === 3 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : 4;
-      const rowBytes = Math.ceil((dims.width * channels * bitDepth) / 8);
-      if (inflated.length !== dims.height * (1 + rowBytes)) fail();
-    } else if (inflated.length === 0) {
-      fail();
-    }
+    if (inflatedLength !== expected) fail();
     return;
   }
   if (mime === "image/jpeg") {
@@ -413,7 +445,28 @@ async function validateImageStructure(
       if (marker === 0xd9) break;
       if (marker === 0xda) {
         seenSos = true;
-        break; // entropy-coded data follows until EOI (checked above)
+        // Scan entropy-coded data: FF00 is a stuffed byte, FFD0-D7 are
+        // restart markers, FFD9 ends the image. Any other marker or a
+        // truncated scan means the file is corrupt.
+        const sosLength = ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0);
+        let scan = offset + 2 + sosLength;
+        let entropyBytes = 0;
+        let ended = false;
+        while (scan < bytes.length) {
+          if (bytes[scan] !== 0xff) {
+            scan += 1;
+            entropyBytes += 1;
+            continue;
+          }
+          const next = bytes[scan + 1] ?? 0;
+          if (next === 0x00) { scan += 2; entropyBytes += 1; continue; }
+          if (next >= 0xd0 && next <= 0xd7) { scan += 2; continue; }
+          if (next === 0xd9) { ended = true; break; }
+          if (next === 0xff) { scan += 1; continue; }
+          fail();
+        }
+        if (!ended || entropyBytes === 0) fail();
+        break;
       }
       const length = ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0);
       if (length < 2 || offset + 2 + length > bytes.length) fail();
@@ -432,6 +485,15 @@ async function validateImageStructure(
   const chunkSize =
     (bytes[16] ?? 0) | ((bytes[17] ?? 0) << 8) | ((bytes[18] ?? 0) << 16) | ((bytes[19] ?? 0) << 24);
   if (20 + chunkSize > riffSize + 8) fail();
+  const fourcc = String.fromCharCode(bytes[12] ?? 0, bytes[13] ?? 0, bytes[14] ?? 0, bytes[15] ?? 0);
+  if (fourcc === "VP8 " && bytes.length >= 30) {
+    // Frame tag: 3 bytes, first partition size in bits 5..23.
+    const tag = (bytes[20] ?? 0) | ((bytes[21] ?? 0) << 8) | ((bytes[22] ?? 0) << 16);
+    const partitionSize = tag >> 5;
+    if (partitionSize === 0 || 23 + partitionSize > 20 + chunkSize) fail();
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) fail();
+  }
+  if (fourcc === "VP8L" && (bytes.length < 25 || bytes[20] !== 0x2f)) fail();
 }
 
 const MAX_IMAGE_PIXELS = 25_000_000;
@@ -451,6 +513,10 @@ export const Actions = {
       ),
     }),
     async handler(ctx) {
+      // Cleanup also runs on read for writable viewers, so pending blobs
+      // do not wait for the next write. Failures stay tracked in
+      // pending_blob_deletes and must not break listing.
+      if (canWrite(ctx)) await processPendingBlobDeletes(ctx).catch(() => undefined);
       const db = ctx.db<typeof schema>();
       // LT-12: progress aggregated in SQL instead of loading every sticker.
       const checkSum = (key: string) =>
@@ -674,8 +740,7 @@ export const Actions = {
           await db
             .insert(schema.pendingBlobDeletes)
             .values({ blobKey: key })
-            .onConflictDoNothing()
-            .catch(() => undefined);
+            .onConflictDoNothing();
         }
         await sweepProjectBlobs(ctx, args.id);
         await processPendingBlobDeletes(ctx);
@@ -710,8 +775,7 @@ export const Actions = {
         await db
           .insert(schema.pendingBlobDeletes)
           .values({ blobKey: key })
-          .onConflictDoNothing()
-          .catch(() => undefined);
+          .onConflictDoNothing();
       }
       await sweepProjectBlobs(ctx, args.id);
       await processPendingBlobDeletes(ctx);
@@ -890,6 +954,10 @@ export const Actions = {
         await deleteBlobTracked(ctx, key);
         throw error;
       }
+      // W-LT3-01: if a cleanup sweep removed the new blob mid-upload,
+      // re-put it so the DB reference can never dangle.
+      const head = await ctx.blobs.head(key).catch(() => null);
+      if (!head) await ctx.blobs.put(key, bytes, { contentType: sniffed });
       // DB now points at the new blob; only then delete the old one.
       if (row.imageBlobKey) await deleteBlobTracked(ctx, row.imageBlobKey);
       ctx.invalidateQueries();

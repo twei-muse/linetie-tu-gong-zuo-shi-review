@@ -68,3 +68,11 @@ bun run typecheck
 - 刪除／減少張數時，blob 清理以 pending_blob_deletes 追蹤並有寬限期與引用再確認，避免刪到上傳中的圖片或留下未追蹤孤兒。
 - Migration 0003 為 stickers 加 FK 與 (project_id, slot) unique：每組重複 slot 保留 id 最大（最新）一列，phrase／expression／note 為空時從被丟棄舊列補回最新非空值；被丟棄列的 image_blob_key 先寫入 pending_blob_deletes 再清理。正式資料庫套用時為 0 專案、0 貼圖格，無資料被丟棄。
 - 版本衝突檢查為必填（expectedUpdatedAt），設定儲存成功後才提示已儲存；圖片上傳會解碼驗證實際尺寸；匯出逐張處理並支援取消。
+
+## 行為備註（W-LT3-01~05 修正）
+
+- 清理：pending_blob_deletes 寬限期一分鐘；可寫身分讀取專案列表時也會觸發清理，不必等下一次寫入。刪除／減少／掃描的清理記錄失敗會明確拋錯（訊息註明主操作已完成與失敗的 key），不吞錯。上傳在 DB 切換後會再確認 blob 存在，缺失就重寫，避免清理競態造成懸空引用。
+- Migration：0003 修訂版合併策略擴及圖片／動畫／檢查清單（保留列無圖時採用舊列圖片與其動畫、檢查清單，被採用的 key 不排入清理）。正式庫套用舊版 0003 時為 0 專案、0 格，修訂版不重跑也無資料差異；0004 為新 migration，確保 pending 表與索引在任何 DB 都存在。
+- 圖片驗證限制：server 做結構驗證（PNG chunk CRC＋串流 inflate 上限、JPEG marker／熵編碼掃描、WebP RIFF／partition），不是完整像素解碼；client 上傳前先以 createImageBitmap 解碼，偽造檔頭的損壞圖會先在 client 被擋。交錯 PNG 以 Adam7 預期尺寸串流核對。
+- 匯出記憶體：匯出清單只保留檔名／規格／大小 metadata，不保留 blob；單檔下載與 ZIP 打包時逐檔即時重產，ZIP 以 Blob parts 組裝、CRC 串流分段計算，峰值約一張 APNG。24 張真機耗時未實測。
+- 唯讀介面：編輯器欄位在唯讀身分下停用，避免誤以為可編輯。

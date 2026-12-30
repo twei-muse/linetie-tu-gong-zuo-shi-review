@@ -72,6 +72,64 @@ SET note = COALESCE(
   note
 );
 --> statement-breakpoint
+UPDATE stickers_new
+SET
+  image_blob_key = (SELECT s.image_blob_key FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1),
+  image_name = (SELECT s.image_name FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1),
+  image_mime = (SELECT s.image_mime FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1),
+  image_width = (SELECT s.image_width FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1),
+  image_height = (SELECT s.image_height FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1),
+  image_size = (SELECT s.image_size FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1),
+  anim_type = COALESCE((SELECT s.anim_type FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1), anim_type),
+  intensity = COALESCE((SELECT s.intensity FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1), intensity),
+  frames = COALESCE((SELECT s.frames FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1), frames),
+  seconds = COALESCE((SELECT s.seconds FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1), seconds),
+  loops = COALESCE((SELECT s.loops FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1), loops),
+  checks = CASE WHEN checks = '{}' THEN COALESCE((SELECT s.checks FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+    ORDER BY s.id DESC LIMIT 1), checks) ELSE checks END
+WHERE image_blob_key IS NULL
+  AND EXISTS (SELECT 1 FROM stickers s
+    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL);
+--> statement-breakpoint
+DELETE FROM pending_blob_deletes
+WHERE blob_key IN (SELECT image_blob_key FROM stickers_new WHERE image_blob_key IS NOT NULL);
+--> statement-breakpoint
 DROP TABLE stickers;
 --> statement-breakpoint
 ALTER TABLE stickers_new RENAME TO stickers;

@@ -9,7 +9,7 @@ const FIELDS = actionFields<typeof Actions>();
 import {
   buildApng,
   buildStaticPng,
-  buildZip,
+  ZipBuilder,
   downloadBlob,
   formatBytes,
   type AnimType,
@@ -967,7 +967,7 @@ function StickerEditor({
         </div>
 
         {/* Fields */}
-        <div className="grid gap-4 sm:grid-cols-2">
+        <fieldset disabled={!canWrite} className="grid gap-4 sm:grid-cols-2">
           <div>
             <label className={labelClass} htmlFor="st-phrase">台詞</label>
             <input {...FIELDS.updateSticker.phrase} id="st-phrase" className={inputClass} value={phrase} onChange={(e) => setPhrase(e.target.value)} />
@@ -1012,7 +1012,7 @@ function StickerEditor({
             <label className={labelClass} htmlFor="st-note">備註</label>
             <input {...FIELDS.updateSticker.note} id="st-note" className={inputClass} value={note} onChange={(e) => setNote(e.target.value)} />
           </div>
-        </div>
+        </fieldset>
         {timingError && (
           <p className="rounded-xl bg-[var(--surface-alt)] px-3 py-2 font-bold text-[var(--coral)]">
             播放秒數 × 循環次數 = {seconds * loops} 秒，超過 LINE 上限 4 秒，請調整。
@@ -1020,7 +1020,7 @@ function StickerEditor({
         )}
 
         {/* Checks */}
-        <fieldset>
+        <fieldset disabled={!canWrite}>
           <legend className={labelClass}>這一格的檢查清單</legend>
           <div className="grid gap-2 sm:grid-cols-2">
             {CHECK_LABELS.map(({ key, label }) => (
@@ -1117,10 +1117,14 @@ function PromptTab({
   );
 }
 
+// W-LT3-04: only metadata is retained; blobs are regenerated on demand
+// for single download / ZIP packing and released immediately.
 interface ExportEntry {
   name: string;
-  blob: Blob;
+  size: number;
   meta: string;
+  kind: "main" | "tab" | "sticker";
+  slot: number;
 }
 
 function ExportTab({
@@ -1163,8 +1167,8 @@ function ExportTab({
     stickers: stickers.map((s) => [s.slot, s.imageUrl, s.animType, s.intensity, s.frames, s.seconds, s.loops]),
   });
   const stale = entries !== null && signature !== generatedSignature;
-  const oversize = (entries ?? []).filter((e) => e.blob.size > ONE_MB);
-  const zipSize = (entries ?? []).reduce((sum, e) => sum + e.blob.size, 0);
+  const oversize = (entries ?? []).filter((e) => e.size > ONE_MB);
+  const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
 
   const generate = async () => {
     if (missing.length > 0) {
@@ -1190,15 +1194,19 @@ function ExportTab({
       labeling("main.png");
       out.push({
         name: "main.png",
-        blob: await buildApng(mainSticker.imageUrl, 240, 240, mainSticker, { signal: controller.signal }),
+        size: (await buildApng(mainSticker.imageUrl, 240, 240, mainSticker, { signal: controller.signal })).size,
         meta: `主圖 240×240・第 ${mainSticker.slot} 格・${mainSticker.frames} 格・${mainSticker.seconds} 秒×${mainSticker.loops}`,
+        kind: "main",
+        slot: mainSticker.slot,
       });
       tick("main.png 完成");
       labeling("tab.png");
       out.push({
         name: "tab.png",
-        blob: await buildStaticPng(tabSticker.imageUrl, 96, 74, { signal: controller.signal }),
+        size: (await buildStaticPng(tabSticker.imageUrl, 96, 74, { signal: controller.signal })).size,
         meta: `標籤圖 96×74・第 ${tabSticker.slot} 格・靜態 PNG`,
+        kind: "tab",
+        slot: tabSticker.slot,
       });
       tick("tab.png 完成");
       for (const s of stickers) {
@@ -1206,14 +1214,16 @@ function ExportTab({
         labeling(`${String(s.slot).padStart(2, "0")}.png`);
         out.push({
           name: `${String(s.slot).padStart(2, "0")}.png`,
-          blob: await buildApng(s.imageUrl, 320, 270, s, { signal: controller.signal }),
+          size: (await buildApng(s.imageUrl, 320, 270, s, { signal: controller.signal })).size,
           meta: `320×270・${s.frames} 格・${s.seconds} 秒×${s.loops} 循環・${ANIM_LABELS[s.animType]}`,
+          kind: "sticker",
+          slot: s.slot,
         });
         tick(`${String(s.slot).padStart(2, "0")}.png 完成`);
       }
       setEntries(out);
       setGeneratedSignature(signature);
-      const over = out.filter((e) => e.blob.size > ONE_MB);
+      const over = out.filter((e) => e.size > ONE_MB);
       notify(
         over.length > 0
           ? `${over.map((e) => e.name).join("、")} 超過 1MB，請減少格數或強度後重新產生`
@@ -1232,19 +1242,46 @@ function ExportTab({
     }
   };
 
+  const regenerate = async (entry: ExportEntry, signal: AbortSignal): Promise<Blob> => {
+    const source = stickers.find((s) => s.slot === entry.slot);
+    if (!source?.imageUrl) throw new Error(`第 ${entry.slot} 格圖片已不存在，請重新產生清單`);
+    if (entry.kind === "main") return buildApng(source.imageUrl, 240, 240, source, { signal });
+    if (entry.kind === "tab") return buildStaticPng(source.imageUrl, 96, 74, { signal });
+    return buildApng(source.imageUrl, 320, 270, source, { signal });
+  };
+
+  const downloadSingle = async (entry: ExportEntry) => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setGenerating(true);
+    try {
+      const blob = await regenerate(entry, controller.signal);
+      downloadBlob(blob, entry.name);
+      notify(`${entry.name} 已下載（${formatBytes(blob.size)}）`);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "下載失敗");
+    } finally {
+      setGenerating(false);
+      abortRef.current = null;
+    }
+  };
+
   const downloadZip = async () => {
     if (!entries || oversize.length > 0 || stale) return;
     const controller = new AbortController();
     abortRef.current = controller;
     setGenerating(true);
     try {
-      const zip = await buildZip(
-        entries.map((e) => ({ name: e.name, blob: e.blob })),
-        {
-          signal: controller.signal,
-          onProgress: (done, total) => setProgress({ done, total, label: "打包 ZIP" }),
-        },
-      );
+      const builder = new ZipBuilder();
+      let doneCount = 0;
+      for (const entry of entries) {
+        setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name}` });
+        const blob = await regenerate(entry, controller.signal);
+        await builder.add(entry.name, blob, controller.signal);
+        doneCount += 1;
+        setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name} 完成` });
+      }
+      const zip = builder.finish();
       downloadBlob(zip, `${project.title || "line-stickers"}.zip`);
       notify(`ZIP 已下載（${formatBytes(zip.size)}），可上傳 LINE Creators Market`);
     } catch (e) {
@@ -1372,7 +1409,7 @@ function ExportTab({
         )}
         {oversize.length > 0 && !stale && (
           <p className="mt-2 font-bold text-[var(--coral)]">
-            超過 1MB：{oversize.map((e) => `${e.name}（${formatBytes(e.blob.size)}）`).join("、")}。
+            超過 1MB：{oversize.map((e) => `${e.name}（${formatBytes(e.size)}）`).join("、")}。
             請到該格減少格數或降低強度，再重新產生。
           </p>
         )}
@@ -1384,10 +1421,10 @@ function ExportTab({
                   <span className="font-black">{entry.name}</span>
                   <span className="block break-words text-[var(--dim)]">{entry.meta}</span>
                 </span>
-                <span className={`shrink-0 font-black ${entry.blob.size > ONE_MB ? "text-[var(--coral)]" : ""}`}>
-                  {formatBytes(entry.blob.size)}
+                <span className={`shrink-0 font-black ${entry.size > ONE_MB ? "text-[var(--coral)]" : ""}`}>
+                  {formatBytes(entry.size)}
                 </span>
-                <button type="button" onClick={() => downloadBlob(entry.blob, entry.name)} disabled={stale} aria-label={`下載 ${entry.name}`} className="shrink-0 rounded-full bg-[var(--surface-alt)] px-3 py-1 font-black disabled:opacity-40">
+                <button type="button" onClick={() => void downloadSingle(entry)} disabled={stale || generating} aria-label={`下載 ${entry.name}`} className="shrink-0 rounded-full bg-[var(--surface-alt)] px-3 py-1 font-black disabled:opacity-40">
                   下載
                 </button>
               </li>
@@ -1491,19 +1528,19 @@ function SettingsTab({
       >
         <div>
           <label className={labelClass} htmlFor="set-title">專案標題</label>
-          <input {...FIELDS.updateProject.title} id="set-title" className={inputClass} value={title} onChange={(e) => setTitle(e.target.value)} />
+          <input {...FIELDS.updateProject.title} id="set-title" disabled={!canWrite} className={inputClass} value={title} onChange={(e) => setTitle(e.target.value)} />
         </div>
         <div>
           <label className={labelClass} htmlFor="set-character">角色設定</label>
-          <textarea {...FIELDS.updateProject.character} id="set-character" className={inputClass} rows={2} value={character} onChange={(e) => setCharacter(e.target.value)} />
+          <textarea {...FIELDS.updateProject.character} id="set-character" disabled={!canWrite} className={inputClass} rows={2} value={character} onChange={(e) => setCharacter(e.target.value)} />
         </div>
         <div>
           <label className={labelClass} htmlFor="set-style">畫風／線條風格</label>
-          <input {...FIELDS.updateProject.style} id="set-style" className={inputClass} value={style} onChange={(e) => setStyle(e.target.value)} />
+          <input {...FIELDS.updateProject.style} id="set-style" disabled={!canWrite} className={inputClass} value={style} onChange={(e) => setStyle(e.target.value)} />
         </div>
         <div>
           <label className={labelClass} htmlFor="set-status">狀態</label>
-          <select id="set-status" className={inputClass} value={status} onChange={(e) => setStatus(e.target.value as Status)}>
+          <select id="set-status" disabled={!canWrite} className={inputClass} value={status} onChange={(e) => setStatus(e.target.value as Status)}>
             {(Object.keys(STATUS_LABELS) as Status[]).map((key) => (
               <option key={key} value={key}>{STATUS_LABELS[key]}</option>
             ))}

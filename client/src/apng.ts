@@ -30,6 +30,27 @@ export function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+/** Incremental CRC32 over streamed chunks (W-LT3-04). */
+export function crc32Update(crc: number, bytes: Uint8Array): number {
+  let c = crc ^ 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = (CRC_TABLE[(c ^ (bytes[i] ?? 0)) & 0xff] ?? 0) ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+async function crc32OfBlob(blob: Blob, signal?: AbortSignal): Promise<number> {
+  let crc = 0;
+  const reader = blob.stream().getReader();
+  for (;;) {
+    throwIfAborted(signal);
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) crc = crc32Update(crc, value);
+  }
+  return crc;
+}
+
 function u32be(value: number): Uint8Array {
   return new Uint8Array([(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff]);
 }
@@ -307,83 +328,103 @@ export interface ZipEntry {
   blob: Blob;
 }
 
-export async function buildZip(entries: ZipEntry[], options: ExportOptions = {}): Promise<Blob> {
-  const now = new Date();
-  const dosTime =
-    ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
-  const dosDate =
-    (((now.getFullYear() - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0xf) << 5) | (now.getDate() & 0x1f);
-  // W-LT2-06: assemble the ZIP from Blob parts (headers + the entry
-  // blobs themselves) instead of copying every entry into one big
-  // Uint8Array; peak memory is one entry (for its CRC) at a time.
-  const parts: BlobPart[] = [];
-  const centralParts: Uint8Array[] = [];
-  let offset = 0;
-  const u16le = (v: number) => new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
-  const u32le = (v: number) =>
-    new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
-  let entryIndex = 0;
-  for (const entry of entries) {
-    throwIfAborted(options.signal);
-    const data = new Uint8Array(await entry.blob.arrayBuffer());
-    const nameBytes = ascii(entry.name);
-    const crc = crc32(data);
+const u16le = (v: number) => new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
+const u32le = (v: number) =>
+  new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
+
+/** Incremental ZIP builder (W-LT3-04): entries are added one at a time
+ * as Blob parts with streamed CRC, so the caller can generate, add and
+ * release each file without retaining the whole set. */
+export class ZipBuilder {
+  private parts: BlobPart[] = [];
+  private centralParts: Uint8Array[] = [];
+  private offset = 0;
+  private count = 0;
+  private dosTime: number;
+  private dosDate: number;
+
+  constructor() {
+    const now = new Date();
+    this.dosTime =
+      ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
+    this.dosDate =
+      (((now.getFullYear() - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0xf) << 5) | (now.getDate() & 0x1f);
+  }
+
+  async add(name: string, blob: Blob, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    const nameBytes = ascii(name);
+    const crc = await crc32OfBlob(blob, signal);
+    const dataLength = blob.size;
     const local = concat([
       u32le(0x04034b50),
       u16le(20),
       u16le(0x0800), // UTF-8 filename flag
       u16le(0), // stored
-      u16le(dosTime),
-      u16le(dosDate),
+      u16le(this.dosTime),
+      u16le(this.dosDate),
       u32le(crc),
-      u32le(data.length),
-      u32le(data.length),
+      u32le(dataLength),
+      u32le(dataLength),
       u16le(nameBytes.length),
       u16le(0),
       nameBytes,
     ]);
-    parts.push(local.buffer as ArrayBuffer, entry.blob);
-    centralParts.push(
+    this.parts.push(local.buffer as ArrayBuffer, blob);
+    this.centralParts.push(
       concat([
         u32le(0x02014b50),
         u16le(20),
         u16le(20),
         u16le(0x0800),
         u16le(0),
-        u16le(dosTime),
-        u16le(dosDate),
+        u16le(this.dosTime),
+        u16le(this.dosDate),
         u32le(crc),
-        u32le(data.length),
-        u32le(data.length),
+        u32le(dataLength),
+        u32le(dataLength),
         u16le(nameBytes.length),
         u16le(0),
         u16le(0),
         u16le(0),
         u16le(0),
         u32le(0),
-        u32le(offset),
+        u32le(this.offset),
         nameBytes,
       ]),
     );
-    offset += local.length + data.length;
-    entryIndex += 1;
-    options.onProgress?.(entryIndex, entries.length);
+    this.offset += local.length + dataLength;
+    this.count += 1;
     await yieldToMain();
   }
-  const central = concat(centralParts);
-  parts.push(central.buffer as ArrayBuffer);
-  const end = concat([
-    u32le(0x06054b50),
-    u16le(0),
-    u16le(0),
-    u16le(entries.length),
-    u16le(entries.length),
-    u32le(central.length),
-    u32le(offset),
-    u16le(0),
-  ]);
-  parts.push(end.buffer as ArrayBuffer);
-  return new Blob(parts, { type: "application/zip" });
+
+  finish(): Blob {
+    const central = concat(this.centralParts);
+    const end = concat([
+      u32le(0x06054b50),
+      u16le(0),
+      u16le(0),
+      u16le(this.count),
+      u16le(this.count),
+      u32le(central.length),
+      u32le(this.offset),
+      u16le(0),
+    ]);
+    return new Blob([...this.parts, central.buffer as ArrayBuffer, end.buffer as ArrayBuffer], {
+      type: "application/zip",
+    });
+  }
+}
+
+export async function buildZip(entries: ZipEntry[], options: ExportOptions = {}): Promise<Blob> {
+  const builder = new ZipBuilder();
+  let index = 0;
+  for (const entry of entries) {
+    await builder.add(entry.name, entry.blob, options.signal);
+    index += 1;
+    options.onProgress?.(index, entries.length);
+  }
+  return builder.finish();
 }
 
 export function downloadBlob(blob: Blob, filename: string) {
