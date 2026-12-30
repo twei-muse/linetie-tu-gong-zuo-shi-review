@@ -91,3 +91,10 @@ bun run typecheck
 - JPEG 檔頭以分段 slice 掃描找 SOF（大 EXIF 不跳過像素預檢）；EXIF 旋轉寬高互換視為一致，不誤拒。
 - Migration 0006 修復非法 JSON 的 checks／submission；0003／0005 合併加 json_valid 守衛，非法 JSON 不使 migration 失敗。
 - 匯出快取單檔下載後釋放該檔、清單 stale 時整組失效；24 張真機記憶體耗時未實測。
+
+## 行為備註（W-LT6-01~04 修正）
+
+- EXIF 旋轉 JPEG：client 解碼尺寸與 SOF 寬高互換時，server 同步放行互換並儲存旋轉後的顯示尺寸，UI 標示、預覽與匯出一致；PNG／WebP 仍須與檔頭尺寸完全一致。
+- checks／submission 守衛：合法 JSON 但非物件（數字／字串／陣列）一律以 json_type = 'object' 守衛處理——列表聚合只計字面 true、解析失敗回預設值、0003／0005 合併的 json_patch 兩側都守衛，新 migration 0007 把既有非物件或非法 JSON 列修復為 '{}'。
+- JPEG 分段掃描（client 檔頭預檢與 server 尺寸／結構驗證一致）：處理 marker 前的填充 0xFF、跳過無長度欄位的 standalone marker（TEM／RSTn／SOI），段數上限由 64 提高為 4096 段（offset 必然前進，仍保留合理防護）。
+- 匯出快取取捨：單檔下載與 ZIP 打包中途都不釋放快取，ZIP 下載完成、清單 stale、重新產生清單或離開匯出分頁時才整組釋放（取代 W-LT5「單檔下載後釋放該檔」做法）。好處是單檔下載後再下載 ZIP（或打包取消後重試）不需重產任何一檔；代價是快取在 ZIP 下載前保留約整組 ZIP 大小的 blob（Blob 可能落盤）。24 張真機記憶體耗時未實測。

@@ -438,6 +438,89 @@ export function downloadBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
+/** Read dimensions from the file header (PNG IHDR / JPEG SOF / WebP)
+ * before decoding, so oversized images are rejected without allocating
+ * a full bitmap (W-LT4-03). JPEG segments are walked with small slice
+ * reads so a large EXIF block before SOF does not defeat the pixel
+ * pre-check (W-LT5-02); padding 0xFF bytes before a marker and
+ * standalone markers (TEM/RSTn/SOI, no length field) are handled, and
+ * the walk is capped at 4096 segments as a sanity bound (W-LT6-03). */
+export async function headerDimensions(
+  file: Blob,
+): Promise<{ width: number; height: number } | null> {
+  const buf = new Uint8Array(await file.slice(0, 262144).arrayBuffer());
+  const u32be = (o: number) =>
+    ((buf[o] ?? 0) * 0x1000000) +
+    ((buf[o + 1] ?? 0) << 16) +
+    ((buf[o + 2] ?? 0) << 8) +
+    (buf[o + 3] ?? 0);
+  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50) {
+    return { width: u32be(16), height: u32be(20) };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8) {
+    // Buffered byte reader over slice reads; segment payloads (EXIF
+    // etc.) are skipped by offset, never loaded whole.
+    let winStart = -1;
+    let win = new Uint8Array(0);
+    const byteAt = async (pos: number): Promise<number | undefined> => {
+      if (pos < winStart || pos >= winStart + win.length) {
+        win = new Uint8Array(await file.slice(pos, pos + 8192).arrayBuffer());
+        winStart = pos;
+      }
+      return win[pos - winStart];
+    };
+    let offset = 2;
+    for (let guard = 0; guard < 4096 && offset < file.size; guard++) {
+      if ((await byteAt(offset)) !== 0xff) return null;
+      // Skip padding 0xFF bytes; the marker is the first non-FF byte.
+      let pos = offset + 1;
+      let marker = await byteAt(pos);
+      while (marker === 0xff) {
+        pos += 1;
+        marker = await byteAt(pos);
+      }
+      if (marker === undefined || marker === 0x00) return null;
+      if (marker === 0xd9 || marker === 0xda) return null; // EOI/SOS before SOF
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        offset = pos + 1; // standalone marker, no length field
+        continue;
+      }
+      if (pos + 3 >= file.size) return null;
+      const length = ((await byteAt(pos + 1)) ?? 0) * 256 + ((await byteAt(pos + 2)) ?? 0);
+      if (length < 2) return null;
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        if (pos + 7 >= file.size) return null;
+        return {
+          height: ((await byteAt(pos + 4)) ?? 0) * 256 + ((await byteAt(pos + 5)) ?? 0),
+          width: ((await byteAt(pos + 6)) ?? 0) * 256 + ((await byteAt(pos + 7)) ?? 0),
+        };
+      }
+      offset = pos + 1 + length;
+    }
+    return null;
+  }
+  if (buf.length >= 30 && buf[0] === 0x52 && buf[8] === 0x57) {
+    const fourcc = String.fromCharCode(buf[12] ?? 0, buf[13] ?? 0, buf[14] ?? 0, buf[15] ?? 0);
+    if (fourcc === "VP8X") {
+      const w = (buf[24] ?? 0) | ((buf[25] ?? 0) << 8) | ((buf[26] ?? 0) << 16);
+      const h = (buf[27] ?? 0) | ((buf[28] ?? 0) << 8) | ((buf[29] ?? 0) << 16);
+      return { width: w + 1, height: h + 1 };
+    }
+    if (fourcc === "VP8L" && buf[20] === 0x2f) {
+      const bits =
+        (buf[21] ?? 0) | ((buf[22] ?? 0) << 8) | ((buf[23] ?? 0) << 16) | ((buf[24] ?? 0) << 24);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    if (fourcc === "VP8 ") {
+      return {
+        width: ((buf[26] ?? 0) | ((buf[27] ?? 0) << 8)) & 0x3fff,
+        height: ((buf[28] ?? 0) | ((buf[29] ?? 0) << 8)) & 0x3fff,
+      };
+    }
+  }
+  return null;
+}
+
 export function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(0)} KB`;

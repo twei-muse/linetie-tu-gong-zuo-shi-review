@@ -12,6 +12,7 @@ import {
   ZipBuilder,
   downloadBlob,
   formatBytes,
+  headerDimensions,
   type AnimType,
 } from "./apng";
 
@@ -115,56 +116,6 @@ function bgClass(bg: PreviewBg): string {
   if (bg === "checker") return "checkerboard";
   if (bg === "light") return "bg-[#f7faf7]";
   return "bg-[#1c2620]";
-}
-
-/** Read dimensions from the file header (PNG IHDR / JPEG SOF / WebP)
- * before decoding, so oversized images are rejected without allocating
- * a full bitmap (W-LT4-03). */
-async function headerDimensions(file: File): Promise<{ width: number; height: number } | null> {
-  const buf = new Uint8Array(await file.slice(0, 262144).arrayBuffer());
-  const u32be = (o: number) => (buf[o]! << 24) | (buf[o + 1]! << 16) | (buf[o + 2]! << 8) | buf[o + 3]!;
-  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50) {
-    return { width: u32be(16), height: u32be(20) };
-  }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8) {
-    // Walk JPEG segments with small slice reads so a large EXIF block
-    // before SOF does not defeat the pixel pre-check (W-LT5-02).
-    let offset = 2;
-    for (let guard = 0; guard < 64 && offset + 9 <= file.size; guard++) {
-      const head = new Uint8Array(await file.slice(offset, offset + 9).arrayBuffer());
-      if (head[0] !== 0xff) return null;
-      const marker = head[1] ?? 0;
-      const length = ((head[2] ?? 0) << 8) | (head[3] ?? 0);
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return {
-          height: ((head[5] ?? 0) << 8) | (head[6] ?? 0),
-          width: ((head[7] ?? 0) << 8) | (head[8] ?? 0),
-        };
-      }
-      if (length < 2) return null;
-      offset += 2 + length;
-    }
-    return null;
-  }
-  if (buf.length >= 30 && buf[0] === 0x52 && buf[8] === 0x57) {
-    const fourcc = String.fromCharCode(buf[12]!, buf[13]!, buf[14]!, buf[15]!);
-    if (fourcc === "VP8X") {
-      const w = buf[24]! | (buf[25]! << 8) | (buf[26]! << 16);
-      const h = buf[27]! | (buf[28]! << 8) | (buf[29]! << 16);
-      return { width: w + 1, height: h + 1 };
-    }
-    if (fourcc === "VP8L" && buf[20] === 0x2f) {
-      const bits = buf[21]! | (buf[22]! << 8) | (buf[23]! << 16) | (buf[24]! << 24);
-      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
-    }
-    if (fourcc === "VP8 ") {
-      return {
-        width: (buf[26]! | (buf[27]! << 8)) & 0x3fff,
-        height: (buf[28]! | (buf[29]! << 8)) & 0x3fff,
-      };
-    }
-  }
-  return null;
 }
 
 async function fileToUpload(file: File) {
@@ -1217,8 +1168,11 @@ function ExportTab({
   const [generating, setGenerating] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  // Generated blobs cached only until ZIP download (then released), so
-  // list generation + ZIP do not encode everything twice (W-LT4-04).
+  // Generated blobs are cached until the ZIP download finishes (or the
+  // list goes stale / is regenerated / this tab unmounts), so list
+  // generation, single-file downloads and ZIP packing never encode the
+  // same file twice (W-LT4-04, W-LT6-04). Trade-off: the cache holds
+  // roughly the whole ZIP in memory until then; see README.
   const blobCacheRef = useRef<Map<string, Blob>>(new Map());
   const missing = stickers.filter((s) => !s.imageUrl);
   // LT-06: only adopt a main/tab slot that exists AND has an image;
@@ -1243,6 +1197,7 @@ function ExportTab({
   useEffect(() => {
     if (stale) blobCacheRef.current.clear();
   }, [stale]);
+  useEffect(() => () => blobCacheRef.current.clear(), []);
   const oversize = (entries ?? []).filter((e) => e.size > ONE_MB);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
 
@@ -1350,6 +1305,10 @@ function ExportTab({
         prev?.map((e) => (e.name === entry.name ? { ...e, size: blob.size } : e)) ?? prev,
       );
     }
+    // Cache the regenerated blob for the ZIP only while the list is
+    // fresh; caching a stale-settings blob could leak into a later ZIP
+    // if settings are reverted to match the signature again.
+    if (!stale) blobCacheRef.current.set(entry.name, blob);
     return blob;
   };
 
@@ -1360,7 +1319,9 @@ function ExportTab({
     try {
       const blob = await regenerate(entry, controller.signal);
       downloadBlob(blob, entry.name);
-      blobCacheRef.current.delete(entry.name);
+      // W-LT6-04: keep the cached blob so a later ZIP download does not
+      // re-encode this file; the cache is released after the ZIP
+      // finishes, when the list goes stale, or on unmount.
       notify(`${entry.name} 已下載（${formatBytes(blob.size)}）`);
     } catch (e) {
       notify(e instanceof Error ? e.message : "下載失敗");
@@ -1382,7 +1343,8 @@ function ExportTab({
         setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name}` });
         const blob = await regenerate(entry, controller.signal);
         await builder.add(entry.name, blob, controller.signal);
-        blobCacheRef.current.delete(entry.name);
+        // Keep the cache until the ZIP finishes, so cancelling mid-pack
+        // and retrying does not re-encode already-packed files.
         doneCount += 1;
         setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name} 完成` });
       }

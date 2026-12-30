@@ -29,6 +29,9 @@ const submissionSchema = z.object({
 type Checks = z.infer<typeof checksSchema>;
 type Submission = z.infer<typeof submissionSchema>;
 
+// W-LT6-02: malformed JSON and valid-but-non-object JSON (number,
+// string, array) both fall back to defaults via the zod object schema;
+// migration 0007 also repairs such rows in place.
 function parseChecks(raw: string): Checks {
   try {
     return checksSchema.parse(JSON.parse(raw));
@@ -301,6 +304,28 @@ function readU32be(bytes: Uint8Array, offset: number): number {
   );
 }
 
+/** W-LT6-03: locate a JPEG marker at `offset`, skipping padding 0xFF
+ * bytes before the marker byte. Returns the marker and the position of
+ * the marker byte, or null if there is no marker there. Segment length
+ * fields start at pos+1; the next segment starts at pos+1+length. */
+function jpegMarkerAt(
+  bytes: Uint8Array,
+  offset: number,
+): { marker: number; pos: number } | null {
+  if (bytes[offset] !== 0xff) return null;
+  let pos = offset + 1;
+  while (pos < bytes.length && bytes[pos] === 0xff) pos += 1;
+  if (pos >= bytes.length) return null;
+  const marker = bytes[pos] ?? 0;
+  if (marker === 0x00) return null; // stuffed byte, only valid in entropy data
+  return { marker, pos };
+}
+
+function jpegIsStandalone(marker: number): boolean {
+  // TEM, RST0-7 and SOI carry no length field.
+  return marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8);
+}
+
 function actualDimensions(bytes: Uint8Array, mime: ImageMime): { width: number; height: number } | null {
   if (mime === "image/png") {
     // IHDR is the first chunk: width/height at bytes 16..24.
@@ -309,19 +334,29 @@ function actualDimensions(bytes: Uint8Array, mime: ImageMime): { width: number; 
   }
   if (mime === "image/jpeg") {
     let offset = 2;
-    while (offset + 9 < bytes.length) {
-      if (bytes[offset] !== 0xff) return null;
-      const marker = bytes[offset + 1] ?? 0;
-      const length = ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0);
+    // W-LT6-03: padding-FF aware, standalone markers skipped, segment
+    // walk capped at 4096 as a sanity bound (offset always advances).
+    for (let guard = 0; guard < 4096 && offset < bytes.length; guard++) {
+      const found = jpegMarkerAt(bytes, offset);
+      if (!found) return null;
+      const { marker, pos } = found;
+      if (marker === 0xd9 || marker === 0xda) return null; // EOI/SOS before SOF
+      if (jpegIsStandalone(marker)) {
+        offset = pos + 1;
+        continue;
+      }
+      if (pos + 3 >= bytes.length) return null;
+      const length = ((bytes[pos + 1] ?? 0) << 8) | (bytes[pos + 2] ?? 0);
+      if (length < 2) return null;
       // SOF0..SOF15 except DHT/JPG/DAC carry the frame size.
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        if (pos + 7 >= bytes.length) return null;
         return {
-          height: ((bytes[offset + 5] ?? 0) << 8) | (bytes[offset + 6] ?? 0),
-          width: ((bytes[offset + 7] ?? 0) << 8) | (bytes[offset + 8] ?? 0),
+          height: ((bytes[pos + 4] ?? 0) << 8) | (bytes[pos + 5] ?? 0),
+          width: ((bytes[pos + 6] ?? 0) << 8) | (bytes[pos + 7] ?? 0),
         };
       }
-      if (length < 2) return null;
-      offset += 2 + length;
+      offset = pos + 1 + length;
     }
     return null;
   }
@@ -372,7 +407,7 @@ async function validateImageStructure(
   mime: ImageMime,
   dims: { width: number; height: number },
 ): Promise<void> {
-  const fail = () => {
+  const fail = (): never => {
     throw new Error("圖片內容損壞或不完整，請重新輸出原圖後再上傳");
   };
   if (mime === "image/png") {
@@ -501,17 +536,24 @@ async function validateImageStructure(
     let offset = 2;
     let seenSof = false;
     let seenSos = false;
-    while (offset + 4 <= bytes.length) {
-      if (bytes[offset] !== 0xff) fail();
-      const marker = bytes[offset + 1] ?? 0;
+    // W-LT6-03: padding-FF aware segment walk, standalone markers
+    // skipped, capped at 4096 segments as a sanity bound.
+    for (let guard = 0; guard < 4096 && offset < bytes.length; guard++) {
+      const { marker, pos } = jpegMarkerAt(bytes, offset) ?? fail();
       if (marker === 0xd9) break;
+      if (jpegIsStandalone(marker)) {
+        offset = pos + 1;
+        continue;
+      }
+      if (pos + 3 >= bytes.length) fail();
       if (marker === 0xda) {
         seenSos = true;
         // Scan entropy-coded data: FF00 is a stuffed byte, FFD0-D7 are
         // restart markers, FFD9 ends the image. Any other marker or a
         // truncated scan means the file is corrupt.
-        const sosLength = ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0);
-        let scan = offset + 2 + sosLength;
+        const sosLength = ((bytes[pos + 1] ?? 0) << 8) | (bytes[pos + 2] ?? 0);
+        if (sosLength < 2) fail();
+        let scan = pos + 1 + sosLength;
         let entropyBytes = 0;
         let ended = false;
         while (scan < bytes.length) {
@@ -530,12 +572,12 @@ async function validateImageStructure(
         if (!ended || entropyBytes === 0) fail();
         break;
       }
-      const length = ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0);
-      if (length < 2 || offset + 2 + length > bytes.length) fail();
+      const length = ((bytes[pos + 1] ?? 0) << 8) | (bytes[pos + 2] ?? 0);
+      if (length < 2 || pos + 1 + length > bytes.length) fail();
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
         seenSof = true;
       }
-      offset += 2 + length;
+      offset = pos + 1 + length;
     }
     if (!seenSof || !seenSos) fail();
     return;
@@ -592,8 +634,12 @@ export const Actions = {
       }
       const db = ctx.db<typeof schema>();
       // LT-12: progress aggregated in SQL instead of loading every sticker.
+      // W-LT6-02: guard with json_type = 'object' (CASE guarantees
+      // json_type is never evaluated on malformed JSON), and count only
+      // a literal JSON true, so legacy non-object checks (number/string)
+      // or non-boolean values cannot skew or break the aggregate.
       const checkSum = (key: string) =>
-        sql<number>`coalesce(sum(case when json_valid(${schema.stickers.checks}) then coalesce(json_extract(${schema.stickers.checks}, ${"$." + key}), 0) else 0 end), 0)`;
+        sql<number>`coalesce(sum(case when json_valid(${schema.stickers.checks}) = 0 then 0 when json_type(${schema.stickers.checks}) <> 'object' then 0 when json_type(${schema.stickers.checks}, ${"$." + key}) = 'true' then 1 else 0 end), 0)`;
       const rows = await db
         .select({
           id: schema.projects.id,
@@ -992,7 +1038,15 @@ export const Actions = {
       if (!dims || dims.width <= 0 || dims.height <= 0) {
         throw new Error("無法讀取圖片尺寸，檔案可能已損壞，請換一張圖");
       }
-      if (dims.width !== args.width || dims.height !== args.height) {
+      // W-LT6-01: an EXIF-rotated JPEG decodes (client createImageBitmap
+      // and <img>) with width/height swapped relative to the SOF frame
+      // size. Accept the swap for JPEG exactly as the client does, and
+      // store the oriented display dimensions so the UI, preview and
+      // export all agree on the same size.
+      const exactDims = dims.width === args.width && dims.height === args.height;
+      const swappedDims =
+        sniffed === "image/jpeg" && dims.width === args.height && dims.height === args.width;
+      if (!exactDims && !swappedDims) {
         throw new Error(`圖片實際尺寸 ${dims.width}×${dims.height} 與上傳資訊不符，請重新上傳`);
       }
       if (dims.width * dims.height > MAX_IMAGE_PIXELS) {
@@ -1014,8 +1068,9 @@ export const Actions = {
               imageBlobKey: key,
               imageName: args.name,
               imageMime: sniffed,
-              imageWidth: dims.width,
-              imageHeight: dims.height,
+              // Oriented display dimensions (== SOF dims unless EXIF-rotated).
+              imageWidth: args.width,
+              imageHeight: args.height,
               imageSize: bytes.length,
               updatedAt: nextTimestamp(row.updatedAt),
             })

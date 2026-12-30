@@ -118,12 +118,14 @@ SET
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
       AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
     ORDER BY s.id DESC LIMIT 1), loops) ELSE loops END,
-  checks = CASE WHEN json_valid(checks) THEN COALESCE(json_patch(
-    (SELECT CASE WHEN json_valid(s.checks) THEN s.checks ELSE '{}' END FROM stickers s
+  checks = CASE WHEN json_valid(checks) = 0 THEN '{}'
+    WHEN json_type(checks) <> 'object' THEN '{}'
+    ELSE COALESCE(json_patch(
+    (SELECT CASE WHEN json_valid(s.checks) = 0 THEN '{}' WHEN json_type(s.checks) <> 'object' THEN '{}' ELSE s.checks END FROM stickers s
       WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
         AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
       ORDER BY s.id DESC LIMIT 1),
-    checks), checks) ELSE '{}' END
+    checks), checks) END
 WHERE image_blob_key IS NULL
   AND EXISTS (SELECT 1 FROM stickers s
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
