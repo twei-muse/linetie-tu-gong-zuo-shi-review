@@ -668,6 +668,34 @@ async function fileToAnalysisJpeg(file: File): Promise<string | undefined> {
   }
 }
 
+/** W-LT14-02: the generator returns no dimensions, so the client
+ * loads the generated image, measures it, and records the real size. */
+async function measureAndRecordDimensions(
+  stickerId: number,
+  blobKey: string,
+  imageUrl: string,
+): Promise<void> {
+  try {
+    const response = await fetch(imageUrl);
+    if (!response.ok) return;
+    const bitmap = await createImageBitmap(await response.blob());
+    const { width, height } = bitmap;
+    bitmap.close();
+    if (width > 0 && height > 0) {
+      await api.recordImageDimensions({ stickerId, blobKey, width, height });
+    }
+  } catch {
+    // Dimensions stay unknown; export uses the loaded image size anyway.
+  }
+}
+
+function formatDuration(totalSeconds: number): string {
+  const rounded = Math.max(0, Math.round(totalSeconds));
+  const minutes = Math.floor(rounded / 60);
+  const seconds = rounded % 60;
+  return minutes > 0 ? `${minutes} 分 ${seconds} 秒` : `${seconds} 秒`;
+}
+
 function ReferencePanel({
   canWrite,
   project,
@@ -686,9 +714,18 @@ function ReferencePanel({
   const [description, setDescription] = useState(project.referenceDescription);
   const [descriptionDirty, setDescriptionDirty] = useState(false);
   const [mode, setMode] = useState<"skip" | "overwrite">("skip");
-  const [generating, setGenerating] = useState<{ done: number; total: number; slot: number } | null>(
-    null,
-  );
+  const [generating, setGenerating] = useState<{
+    done: number;
+    total: number;
+    slot: number;
+    startedAt: number;
+  } | null>(null);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!generating) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [generating !== null]);
   const [failures, setFailures] = useState<{ stickerId: number; slot: number; message: string }[]>(
     [],
   );
@@ -729,7 +766,9 @@ function ReferencePanel({
       notify(
         result.analyzed
           ? "參考照片已上傳，角色特徵分析完成，可以自動生成了"
-          : "參考照片已上傳，但角色分析失敗，請在下方手動填角色描述後再生成",
+          : project.referenceDescription.trim()
+            ? "參考照片已上傳，但這次分析失敗，沿用舊的角色描述（下方可修改）"
+            : "參考照片已上傳，但角色分析失敗，請在下方手動填角色描述後再生成",
       );
     } catch (error) {
       notify(error instanceof Error ? error.message : "參考照片上傳失敗");
@@ -739,7 +778,8 @@ function ReferencePanel({
   };
 
   const generateOne = async (sticker: Sticker) => {
-    await api.generateStickerImage({ stickerId: sticker.id });
+    const result = await api.generateStickerImage({ stickerId: sticker.id });
+    await measureAndRecordDimensions(sticker.id, result.blobKey, result.imageUrl);
     invalidate();
   };
 
@@ -750,12 +790,13 @@ function ReferencePanel({
       return;
     }
     cancelRef.current = false;
+    const startedAt = Date.now();
     setFailures([]);
     const failed: { stickerId: number; slot: number; message: string }[] = [];
     let done = 0;
     for (const sticker of targets) {
       if (cancelRef.current) break;
-      setGenerating({ done, total: targets.length, slot: sticker.slot });
+      setGenerating({ done, total: targets.length, slot: sticker.slot, startedAt });
       try {
         await generateOne(sticker);
       } catch (error) {
@@ -767,7 +808,7 @@ function ReferencePanel({
         setFailures([...failed]);
       }
       done += 1;
-      setGenerating({ done, total: targets.length, slot: sticker.slot });
+      setGenerating({ done, total: targets.length, slot: sticker.slot, startedAt });
     }
     setGenerating(null);
     const succeeded = done - failed.length;
@@ -776,14 +817,14 @@ function ReferencePanel({
         ? `自動生成已取消：完成 ${succeeded} 格${failed.length ? `、失敗 ${failed.length} 格（下方可重試）` : ""}，進行中的那格若已完成會保留`
         : failed.length
           ? `自動生成完成 ${succeeded} 格，失敗 ${failed.length} 格（下方可逐格重試）`
-          : `自動生成完成 ${succeeded} 格，記得逐格檢查文字正確再匯出`,
+          : `自動生成完成 ${succeeded} 格，記得逐格檢查文字正確與背景透明再匯出`,
     );
   };
 
   const retryFailure = async (failure: { stickerId: number; slot: number }) => {
     const sticker = stickers.find((s) => s.id === failure.stickerId);
     if (!sticker) return;
-    setGenerating({ done: 0, total: 1, slot: sticker.slot });
+    setGenerating({ done: 0, total: 1, slot: sticker.slot, startedAt: Date.now() });
     try {
       await generateOne(sticker);
       setFailures((prev) => prev.filter((f) => f.stickerId !== failure.stickerId));
@@ -822,7 +863,8 @@ function ReferencePanel({
       <p className="mt-1 text-sm text-[var(--dim)]">
         上傳角色參考照片，系統會分析角色特徵，再依每格台詞逐格生圖填回。
         生圖以特徵描述為準、不是原圖直接複製，長相盡量接近但不保證與照片完全一致；
-        文字可能有錯字、背景可能非透明，生成後請逐格檢查，不滿意的單格重新生成。
+        文字可能有錯字、背景可能非透明，生成後請逐格人工檢查文字與背景，不滿意的單格重新生成。
+        上傳的參考照片會送交平台視覺模型分析角色特徵；AI 生成的貼圖送審時需申報 AI 使用。
       </p>
       <div className="mt-3 flex flex-wrap items-start gap-4">
         <div className="w-36 shrink-0">
@@ -963,6 +1005,19 @@ function ReferencePanel({
               </button>
             )}
           </div>
+          {canGenerate && !generating && (
+            <p className="mt-2 text-sm font-bold text-[var(--dim)]">
+              {(() => {
+                const count =
+                  mode === "overwrite"
+                    ? stickers.length
+                    : stickers.filter((st) => !st.imageUrl).length;
+                return count > 0
+                  ? `預估生成 ${count} 格、每格約 20–60 秒，總共約 ${formatDuration(count * 20)}–${formatDuration(count * 60)}，生成中可取消。`
+                  : "全部格子都有圖片了；選「覆蓋全部」可整組重生。";
+              })()}
+            </p>
+          )}
           {!canGenerate && canWrite && (
             <p className="mt-2 text-sm font-bold text-[var(--dim)]">
               先上傳參考照片，或在「專案設定」填角色設定，才能自動生成。
@@ -971,7 +1026,15 @@ function ReferencePanel({
           {generating && (
             <div className="mt-3" role="status" aria-label={`生成進度 ${generating.done}/${generating.total}`}>
               <ProgressBar
-                label={`生成中 ${generating.done}/${generating.total}・第 ${generating.slot} 格（每格約需數十秒）`}
+                label={`生成中 ${generating.done}/${generating.total}・第 ${generating.slot} 格・已耗時 ${formatDuration((now - generating.startedAt) / 1000)}・預估剩餘約 ${formatDuration(
+                  Math.max(
+                    0,
+                    (generating.total - generating.done) *
+                      (generating.done > 0
+                        ? (now - generating.startedAt) / 1000 / generating.done
+                        : 40),
+                  ),
+                )}`}
                 value={generating.total ? generating.done / generating.total : 0}
               />
             </div>
@@ -1371,9 +1434,10 @@ function StickerEditor({
                 setGenerating(true);
                 void api
                   .generateStickerImage({ stickerId: sticker.id })
-                  .then(() => {
+                  .then(async (result) => {
+                    await measureAndRecordDimensions(sticker.id, result.blobKey, result.imageUrl);
                     invalidate();
-                    notify(`第 ${sticker.slot} 格已自動生成，記得檢查文字正確`);
+                    notify(`第 ${sticker.slot} 格已自動生成，記得檢查文字正確與背景透明`);
                   })
                   .catch((error: unknown) =>
                     notify(error instanceof Error ? error.message : "生成失敗，請重試"),

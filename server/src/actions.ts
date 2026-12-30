@@ -1443,7 +1443,12 @@ export const Actions = {
     description:
       "Auto-generates one sticker image from the reference-photo character description, project style and the slot phrase, and fills it into the slot.",
     request: z.object({ stickerId: z.number().int().positive() }),
-    response: z.object({ ok: z.boolean(), size: z.number() }),
+    response: z.object({
+      ok: z.boolean(),
+      size: z.number(),
+      blobKey: z.string(),
+      imageUrl: z.string(),
+    }),
     async handler(ctx, args) {
       assertCanWrite(ctx);
       await processPendingBlobDeletes(ctx);
@@ -1511,7 +1516,41 @@ export const Actions = {
       }
       if (sticker.imageBlobKey) await deleteBlobTracked(ctx, sticker.imageBlobKey);
       ctx.invalidateQueries();
-      return { ok: true, size: generated.bytes };
+      return {
+        ok: true,
+        size: generated.bytes,
+        blobKey: generated.blobKey,
+        imageUrl: await ctx.blobs.getUrl(generated.blobKey),
+      };
+    },
+  }),
+
+  recordImageDimensions: defineAction({
+    description:
+      "Records the actual pixel dimensions of a generated sticker image (reported by the client after loading it).",
+    request: z.object({
+      stickerId: z.number().int().positive(),
+      blobKey: z.string().min(1).max(500),
+      width: z.number().int().positive().max(10000),
+      height: z.number().int().positive().max(10000),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx);
+      const db = ctx.db<typeof schema>();
+      // Only fills dimensions for the exact blob the client measured;
+      // a replaced image simply does not match and nothing changes.
+      await db
+        .update(schema.stickers)
+        .set({ imageWidth: args.width, imageHeight: args.height })
+        .where(
+          and(
+            eq(schema.stickers.id, args.stickerId),
+            eq(schema.stickers.imageBlobKey, args.blobKey),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 } satisfies ActionsModule;
