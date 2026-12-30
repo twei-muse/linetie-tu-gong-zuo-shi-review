@@ -9,6 +9,7 @@ const DEFAULT_PHRASES = [
 ];
 
 const statusEnum = z.enum(["planning", "drawing", "animating", "ready", "submitted", "published"]);
+const kindEnum = z.enum(["static", "animated"]);
 const animEnum = z.enum(["bounce", "sway", "pulse", "slide", "spin"]);
 const checksSchema = z.object({
   phraseFinal: z.boolean().default(false),
@@ -85,6 +86,7 @@ const projectShape = z.object({
   character: z.string(),
   style: z.string(),
   stickerCount: z.number(),
+  kind: kindEnum,
   status: statusEnum,
   mainSlot: z.number().nullable(),
   tabSlot: z.number().nullable(),
@@ -128,7 +130,7 @@ type StickerRow = typeof schema.stickers.$inferSelect;
 function projectOut(
   row: Pick<
     ProjectRow,
-    | "id" | "title" | "character" | "style" | "stickerCount" | "status"
+    | "id" | "title" | "character" | "style" | "stickerCount" | "kind" | "status"
     | "mainSlot" | "tabSlot" | "submission" | "createdAt" | "updatedAt"
   >,
 ): z.infer<typeof projectShape> {
@@ -138,6 +140,7 @@ function projectOut(
     character: row.character,
     style: row.style,
     stickerCount: row.stickerCount,
+    kind: row.kind,
     status: row.status,
     mainSlot: row.mainSlot,
     tabSlot: row.tabSlot,
@@ -813,6 +816,7 @@ export const Actions = {
           character: schema.projects.character,
           style: schema.projects.style,
           stickerCount: schema.projects.stickerCount,
+          kind: schema.projects.kind,
           status: schema.projects.status,
           mainSlot: schema.projects.mainSlot,
           tabSlot: schema.projects.tabSlot,
@@ -872,12 +876,13 @@ export const Actions = {
   }),
 
   createProject: defineAction({
-    description: "Creates a sticker project and its 8/16/24 slots prefilled with editable everyday phrases.",
+    description: "Creates a static or animated sticker project and its 8/16/24 slots prefilled with editable everyday phrases.",
     request: z.object({
       title: z.string().trim().min(1, "請輸入專案標題").max(80),
       character: z.string().max(500).default(""),
       style: z.string().max(500).default(""),
       stickerCount: z.union([z.literal(8), z.literal(16), z.literal(24)]).default(16),
+      kind: kindEnum.default("static"),
       status: statusEnum.default("planning"),
     }),
     response: z.object({ id: z.number() }),
@@ -896,6 +901,7 @@ export const Actions = {
             character: args.character,
             style: args.style,
             stickerCount: args.stickerCount,
+            kind: args.kind,
             status: args.status,
           })
           .returning(),
@@ -914,12 +920,13 @@ export const Actions = {
   }),
 
   updateProject: defineAction({
-    description: "Updates project title, character, style, status, main/tab source slots and submission checklist.",
+    description: "Updates project title, character, style, kind (static/animated), status, main/tab source slots and submission checklist.",
     request: z.object({
       id: z.number().int().positive(),
       title: z.string().trim().min(1, "請輸入專案標題").max(80),
       character: z.string().max(500),
       style: z.string().max(500),
+      kind: kindEnum,
       status: statusEnum,
       mainSlot: z.number().int().min(1).max(24).nullable(),
       tabSlot: z.number().int().min(1).max(24).nullable(),
@@ -953,6 +960,7 @@ export const Actions = {
           title: args.title,
           character: args.character,
           style: args.style,
+          kind: args.kind,
           status: args.status,
           mainSlot: args.mainSlot,
           tabSlot: args.tabSlot,

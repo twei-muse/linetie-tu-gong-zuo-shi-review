@@ -6,6 +6,8 @@ export const projects = sqliteTable("projects", {
   character: text("character").notNull().default(""),
   style: text("style").notNull().default(""),
   stickerCount: integer("sticker_count").notNull().default(16),
+  // Static (no animation) is the default kind; animated keeps APNG.
+  kind: text("kind", { enum: ["static", "animated"] }).notNull().default("static"),
   status: text("status", {
     enum: ["planning", "drawing", "animating", "ready", "submitted", "published"],
   })

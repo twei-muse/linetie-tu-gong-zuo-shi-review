@@ -9,6 +9,7 @@ const FIELDS = actionFields<typeof Actions>();
 import {
   buildApng,
   buildStaticPng,
+  buildStaticStickerPng,
   ZipBuilder,
   downloadBlob,
   formatBytes,
@@ -31,6 +32,7 @@ type Project = ApiResponse<typeof api, "listProjects">["projects"][number];
 type ProjectDetail = NonNullable<ApiResponse<typeof api, "getProject">["project"]>;
 type Sticker = ApiResponse<typeof api, "getProject">["stickers"][number];
 type Status = Project["status"];
+type Kind = Project["kind"];
 type Checks = Sticker["checks"];
 type Submission = ProjectDetail["submission"];
 
@@ -64,18 +66,32 @@ const SUBMISSION_LABELS: { key: keyof Submission; label: string }[] = [
   { key: "titleReady", label: "標題與說明已準備" },
   { key: "priceReady", label: "售價已決定" },
 ];
-const GUIDELINE_URL = "https://creator.line.me/zh-hant/guideline/animationsticker/";
+const KIND_LABELS: Record<Kind, string> = { static: "靜態", animated: "動態" };
+const GUIDELINE_URLS: Record<Kind, string> = {
+  static: "https://creator.line.me/zh-hant/guideline/sticker/",
+  animated: "https://creator.line.me/zh-hant/guideline/animationsticker/",
+};
+const STATIC_CHECK_LABELS: { key: keyof Checks; label: string }[] = [
+  { key: "phraseFinal", label: "台詞定稿" },
+  { key: "drawn", label: "生圖完成" },
+  { key: "textChecked", label: "文字檢查通過" },
+  { key: "animated", label: "背景透明確認" },
+  { key: "specChecked", label: "規格檢查通過" },
+];
+function checkLabels(kind: Kind) {
+  return kind === "static" ? STATIC_CHECK_LABELS : CHECK_LABELS;
+}
 const ONE_MB = 1024 * 1024;
 
 function buildPrompt(project: ProjectDetail, sticker: Sticker): string {
   const lines = [
-    `請畫一張 LINE 動態貼圖用的靜態圖，角色設定：${project.character || "（請先在專案設定填角色設定）"}`,
+    `請畫一張 LINE ${project.kind === "static" ? "靜態" : "動態"}貼圖用的靜態圖，角色設定：${project.character || "（請先在專案設定填角色設定）"}`,
     `畫風：${project.style || "粗黑框線、平塗上色、表情誇張可愛"}`,
     `這一格的台詞：「${sticker.phrase || "（未填台詞）"}」，表情／動作：${sticker.expression || "配合台詞的自然表情與動作"}`,
     "要求：",
     "- 每張的角色長相、服裝、配色都要一致，不要換造型",
     "- 台詞文字和圖畫在同一張圖裡，繁體中文，每個字都要寫正確、清楚好讀",
-    "- 背景：單一純色（純洋紅 #FF00FF；角色本身有粉紅／洋紅色時改純綠 #00FF00）填滿整個背景，無漸層、無陰影、無場景；角色與文字完整在畫面內、不貼邊，四周留空間給動畫位移，上傳回工作室後用「去背」轉成透明",
+    `- 背景：單一純色（純洋紅 #FF00FF；角色本身有粉紅／洋紅色時改純綠 #00FF00）填滿整個背景，無漸層、無陰影、無場景；角色與文字完整在畫面內、不貼邊，${project.kind === "static" ? "四周留約 10px 以上留白" : "四周留空間給動畫位移"}，上傳回工作室後用「去背」轉成透明`,
     "- 角色、服裝、文字不要用背景那個純色，避免去背時被一起去掉",
     "- 不要多餘文字、不要浮水印、不要簽名、不要邊框裝飾",
   ];
@@ -276,6 +292,7 @@ export function App() {
       title: patch.title ?? project.title,
       character: patch.character ?? project.character,
       style: patch.style ?? project.style,
+      kind: patch.kind ?? project.kind,
       status: patch.status ?? project.status,
       mainSlot: patch.mainSlot !== undefined ? patch.mainSlot : project.mainSlot,
       tabSlot: patch.tabSlot !== undefined ? patch.tabSlot : project.tabSlot,
@@ -350,11 +367,11 @@ export function App() {
           {!projectsQuery.isPending && projects.length === 0 && (
             <section className="rounded-3xl border-2 border-dashed border-[var(--border)] bg-[var(--surface)] px-5 py-12 text-center">
               <p className="text-5xl" aria-hidden="true">💬</p>
-              <h1 className="mt-4 text-2xl font-black">做一組會動的 LINE 貼圖</h1>
+              <h1 className="mt-4 text-2xl font-black">做一組 LINE 貼圖</h1>
               <p className="mx-auto mt-2 max-w-md text-[var(--dim)]">
                 先定台詞和角色設定，在聊天裡把參考照片傳給助理，助理用參考圖生成後
-                直接填入各格；你逐張檢查文字、去背，再做成 APNG 動畫，
-                最後補主圖、標籤圖打包 ZIP 送審。
+                直接填入各格；你逐張檢查文字、去背，
+                最後補主圖、標籤圖打包 ZIP 送審。預設靜態貼圖（不要動畫），專案頁可切換動態 APNG。
               </p>
               <button
                 type="button"
@@ -379,9 +396,27 @@ export function App() {
                   <div className="min-w-0">
                     <h1 className="min-w-0 break-words text-2xl font-black">{project.title}</h1>
                     <p className="mt-1 min-w-0 break-words text-sm text-[var(--dim)]">
-                      {project.stickerCount} 張動態貼圖・{STATUS_LABELS[project.status]}
+                      {project.stickerCount} 張{KIND_LABELS[project.kind]}貼圖・{STATUS_LABELS[project.status]}
                       {project.character ? `・${project.character}` : ""}
                     </p>
+                  </div>
+                  <div className="flex items-center gap-2" role="group" aria-label="貼圖類型">
+                    {(["static", "animated"] as const).map((kind) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        aria-pressed={project.kind === kind}
+                        disabled={!canWrite || project.kind === kind}
+                        onClick={() => saveProject({ kind }, () => setToast(kind === "static" ? "已切換為靜態貼圖（不要動畫）" : "已切換為動態貼圖（APNG）"))}
+                        className={`rounded-full px-3 py-1 text-sm font-black disabled:opacity-100 ${
+                          project.kind === kind
+                            ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                            : "bg-[var(--surface-alt)] text-[var(--dim)]"
+                        }`}
+                      >
+                        {KIND_LABELS[kind]}貼圖
+                      </button>
+                    ))}
                   </div>
                   <div className="flex items-center gap-2" role="group" aria-label="預覽背景">
                     {(
@@ -414,7 +449,7 @@ export function App() {
                 <ol className="mt-4 hidden flex-wrap gap-x-4 gap-y-1 text-sm text-[var(--dim)] md:flex">
                   <li>1 定台詞與角色</li>
                   <li>2 聊天傳參考照片給助理，助理生成填入各格</li>
-                  <li>3 檢查文字、去背、做 APNG 動畫</li>
+                  <li>3 檢查文字、去背{project.kind === "animated" ? "、做 APNG 動畫" : "（靜態，不做動畫）"}</li>
                   <li>4 主圖＋標籤圖打包 ZIP 送審（AI 使用要申報）</li>
                 </ol>
               </header>
@@ -446,6 +481,7 @@ export function App() {
                       invalidate={invalidate}
                     />
                     <StickerGrid
+                    kind={project.kind}
                     stickers={stickers}
                     previewBg={previewBg}
                       onEdit={setEditingSlot}
@@ -639,7 +675,7 @@ function ProjectRail({
             >
               <span className="block truncate font-black">{p.title}</span>
               <span className="mt-0.5 block text-xs text-[var(--dim)]">
-                {STATUS_LABELS[p.status]}・圖片 {p.imagesDone}/{p.stickerCount}・檢查{" "}
+                {KIND_LABELS[p.kind]}・{STATUS_LABELS[p.status]}・圖片 {p.imagesDone}/{p.stickerCount}・檢查{" "}
                 {p.checksTotal ? Math.round((p.checksDone / p.checksTotal) * 100) : 0}%
               </span>
               <span className="block text-xs text-[var(--dim)]">
@@ -982,7 +1018,7 @@ function ReferencePanel({
         <li>助理用參考圖逐格生成，長相以照片為準，生成後直接填入下方對應格子。</li>
         <li>
           回來這裡逐格檢查文字與長相；背景還沒透明的用下方「一鍵去背全部」或單格去背，
-          不滿意的格子在聊天裡請助理重生該格，再調動畫、匯出 ZIP 送審（AI 生成需申報）。
+          不滿意的格子在聊天裡請助理重生該格，{project.kind === "animated" ? "再調動畫、" : ""}匯出 ZIP 送審（AI 生成需申報）。
         </li>
       </ol>
       <p className="mt-3 text-sm font-bold" role="status">
@@ -1301,11 +1337,13 @@ function ReferencePanel({
 }
 
 function StickerGrid({
+  kind,
   stickers,
   previewBg,
   onEdit,
   onDropFiles,
 }: {
+  kind: Kind;
   stickers: Sticker[];
   previewBg: PreviewBg;
   onEdit: (slot: number) => void;
@@ -1315,11 +1353,13 @@ function StickerGrid({
   return (
     <section aria-label="貼圖格列表">
       <p className="mb-3 text-sm text-[var(--dim)]">
-        點任一格編輯台詞、上傳圖片與調整動畫；也可以直接把圖片拖到格子上。預覽依匯出設定播放（秒數×循環次數）後停在原位，點進格子可重播。
+        {kind === "static"
+          ? "點任一格編輯台詞與上傳圖片；也可以直接把圖片拖到格子上。靜態貼圖不做動畫，預覽就是匯出的靜態圖。"
+          : "點任一格編輯台詞、上傳圖片與調整動畫；也可以直接把圖片拖到格子上。預覽依匯出設定播放（秒數×循環次數）後停在原位，點進格子可重播。"}
       </p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
         {stickers.map((sticker) => {
-          const done = CHECK_LABELS.filter((c) => sticker.checks[c.key]).length;
+          const done = checkLabels(kind).filter((c) => sticker.checks[c.key]).length;
           return (
             <article
               key={sticker.id}
@@ -1343,7 +1383,7 @@ function StickerGrid({
                 aria-label={`編輯第 ${sticker.slot} 格 ${sticker.phrase || "未填台詞"}`}
                 className="block w-full text-left"
               >
-                <span className={`relative flex aspect-[320/270] items-end justify-center overflow-hidden [container-type:inline-size] ${bgClass(previewBg)}`}>
+                <span className={`relative flex ${kind === "static" ? "aspect-[370/320] items-center" : "aspect-[320/270] items-end"} justify-center overflow-hidden [container-type:inline-size] ${bgClass(previewBg)}`}>
                   <span className="absolute left-2 top-2 rounded-full bg-[var(--text)] px-2 py-0.5 text-xs font-black text-[var(--bg)]">
                     {String(sticker.slot).padStart(2, "0")}
                   </span>
@@ -1351,8 +1391,8 @@ function StickerGrid({
                     <img
                       src={sticker.imageUrl}
                       alt={`第 ${sticker.slot} 格貼圖：${sticker.phrase}`}
-                      className="sticker-anim max-h-[86%] max-w-[84%] object-contain"
-                      style={animStyle(sticker, true)}
+                      className={kind === "static" ? "max-h-[92%] max-w-[92%] object-contain" : "sticker-anim max-h-[86%] max-w-[84%] object-contain"}
+                      style={kind === "static" ? undefined : animStyle(sticker, true)}
                       draggable={false}
                     />
                   ) : (
@@ -1367,11 +1407,12 @@ function StickerGrid({
                     {sticker.phrase || "（未填台詞）"}
                   </span>
                   <span className="mt-0.5 block text-xs text-[var(--dim)]">
-                    {ANIM_LABELS[sticker.animType]}・{sticker.frames} 格・{sticker.seconds} 秒×
-                    {sticker.loops} 循環
+                    {kind === "static"
+                      ? "靜態 PNG・最大 370×320"
+                      : `${ANIM_LABELS[sticker.animType]}・${sticker.frames} 格・${sticker.seconds} 秒×${sticker.loops} 循環`}
                   </span>
                   <span className="mt-2 flex items-center gap-1" aria-label={`檢查完成 ${done}/5`}>
-                    {CHECK_LABELS.map((c) => (
+                    {checkLabels(kind).map((c) => (
                       <span
                         key={c.key}
                         title={c.label}
@@ -1438,9 +1479,10 @@ function CreateProjectModal({
   const [character, setCharacter] = useState("");
   const [style, setStyle] = useState("");
   const [count, setCount] = useState<8 | 16 | 24>(16);
+  const [kind, setKind] = useState<Kind>("static");
   const [error, setError] = useState("");
   const create = useMutation({
-    mutationFn: () => api.createProject({ title: title.trim(), character, style, stickerCount: count, status: "planning" }),
+    mutationFn: () => api.createProject({ title: title.trim(), character, style, stickerCount: count, kind, status: "planning" }),
     onSuccess: (data) => onCreated(data.id),
     onError: (e) => notify(e instanceof Error ? e.message : "建立失敗"),
   });
@@ -1470,6 +1512,22 @@ function CreateProjectModal({
           <label className={labelClass} htmlFor="new-style">畫風／線條風格</label>
           <input {...FIELDS.createProject.style} id="new-style" className={inputClass} value={style} onChange={(e) => setStyle(e.target.value)} placeholder="例如：粗黑框線、平塗上色、表情誇張" />
         </div>
+        <fieldset>
+          <legend className={labelClass}>貼圖類型</legend>
+          <div className="flex gap-2">
+            {(["static", "animated"] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={kind === k}
+                onClick={() => setKind(k)}
+                className={`flex-1 rounded-xl py-2 font-black ${kind === k ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface-alt)]"}`}
+              >
+                {k === "static" ? "靜態（不要動畫）" : "動態（APNG）"}
+              </button>
+            ))}
+          </div>
+        </fieldset>
         <fieldset>
           <legend className={labelClass}>貼圖張數</legend>
           <div className="flex gap-2">
@@ -1537,7 +1595,8 @@ function StickerEditor({
   const bgSourceRef = useRef<{ url: string; data: ImageData } | null>(null);
 
   const draft: Sticker = { ...sticker, phrase, expression, animType, intensity, frames, seconds, loops, note, checks };
-  const timingError = seconds * loops > 4;
+  const isStatic = project.kind === "static";
+  const timingError = !isStatic && seconds * loops > 4;
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -1669,6 +1728,16 @@ function StickerEditor({
     if (!sticker.imageUrl) return;
     setDownloading(true);
     try {
+      if (isStatic) {
+        const { blob, width, height } = await buildStaticStickerPng(sticker.imageUrl);
+        downloadBlob(blob, `${String(sticker.slot).padStart(2, "0")}.png`);
+        notify(
+          blob.size > ONE_MB
+            ? `靜態 PNG 已下載（${width}×${height}），但 ${formatBytes(blob.size)} 超過 1MB`
+            : `靜態 PNG 已下載（${width}×${height}，${formatBytes(blob.size)}）`,
+        );
+        return;
+      }
       const blob = await buildApng(sticker.imageUrl, 320, 270, draft);
       downloadBlob(blob, `${String(sticker.slot).padStart(2, "0")}.png`);
       notify(
@@ -1677,7 +1746,7 @@ function StickerEditor({
           : `APNG 已下載（${formatBytes(blob.size)}）`,
       );
     } catch (e) {
-      notify(e instanceof Error ? e.message : "APNG 產生失敗");
+      notify(e instanceof Error ? e.message : isStatic ? "PNG 產生失敗" : "APNG 產生失敗");
     } finally {
       setDownloading(false);
     }
@@ -1689,7 +1758,7 @@ function StickerEditor({
         {/* Preview + upload */}
         <div>
           <div
-            className={`relative flex aspect-[320/270] items-end justify-center overflow-hidden rounded-2xl [container-type:inline-size] ${bgClass(previewBg)}`}
+            className={`relative flex ${isStatic ? "aspect-[370/320] items-center" : "aspect-[320/270] items-end"} justify-center overflow-hidden rounded-2xl [container-type:inline-size] ${bgClass(previewBg)}`}
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
@@ -1700,9 +1769,9 @@ function StickerEditor({
               <img
                 key={replayKey}
                 src={sticker.imageUrl}
-                alt={`第 ${sticker.slot} 格動畫預覽`}
-                className="sticker-anim max-h-[86%] max-w-[84%] object-contain"
-                style={animStyle(draft, playing)}
+                alt={`第 ${sticker.slot} 格${isStatic ? "靜態" : "動畫"}預覽`}
+                className={isStatic ? "max-h-[92%] max-w-[92%] object-contain" : "sticker-anim max-h-[86%] max-w-[84%] object-contain"}
+                style={isStatic ? undefined : animStyle(draft, playing)}
                 draggable={false}
               />
             ) : (
@@ -1711,6 +1780,9 @@ function StickerEditor({
               </p>
             )}
           </div>
+          {isStatic ? (
+            <p className="mt-2 text-sm text-[var(--dim)]">靜態貼圖預覽（最大 370×320、偶數尺寸、四周約 10px 留白，匯出為靜態 PNG，不做動畫）</p>
+          ) : (
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <button type="button" onClick={() => setPlaying(!playing)} aria-pressed={playing} className="rounded-full bg-[var(--surface-alt)] px-4 py-1.5 font-black">
               {playing ? "⏸ 暫停預覽" : "▶ 播放預覽"}
@@ -1720,6 +1792,7 @@ function StickerEditor({
             </button>
             <span className="text-sm text-[var(--dim)]">預覽比例 320×270・{frames} 格・{seconds} 秒×{loops} 循環（與匯出相同，播完停在原位）</span>
           </div>
+          )}
           {sticker.imageUrl && (
             <p className="mt-1 break-all text-sm text-[var(--dim)]">
               {sticker.imageName}
@@ -1784,7 +1857,7 @@ function StickerEditor({
             {sticker.imageUrl && (
               <>
                 <button type="button" onClick={() => void downloadApng()} disabled={downloading || timingError} className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black disabled:opacity-50">
-                  {downloading ? "產生中…" : "下載這格 APNG"}
+                  {downloading ? "產生中…" : isStatic ? "下載這格 PNG" : "下載這格 APNG"}
                 </button>
                 <button type="button" onClick={() => remove.mutate()} disabled={!canWrite} className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black text-[var(--coral)] disabled:opacity-50">
                   移除圖片
@@ -1879,6 +1952,7 @@ function StickerEditor({
             <label className={labelClass} htmlFor="st-phrase">台詞</label>
             <input {...FIELDS.updateSticker.phrase} id="st-phrase" className={inputClass} value={phrase} onChange={(e) => setPhrase(e.target.value)} />
           </div>
+          {!isStatic && (
           <div>
             <label className={labelClass} htmlFor="st-anim">動畫類型</label>
             <select id="st-anim" className={inputClass} value={animType} onChange={(e) => setAnimType(e.target.value as AnimType)}>
@@ -1887,10 +1961,12 @@ function StickerEditor({
               ))}
             </select>
           </div>
+          )}
           <div className="sm:col-span-2">
             <label className={labelClass} htmlFor="st-expression">表情／動作描述</label>
             <input {...FIELDS.updateSticker.expression} id="st-expression" className={inputClass} value={expression} onChange={(e) => setExpression(e.target.value)} placeholder="例如：雙手比愛心、眼睛閃亮" />
           </div>
+          {!isStatic && (<>
           <div>
             <label className={labelClass} htmlFor="st-intensity">動畫強度（{intensity}/10）</label>
             <input {...FIELDS.updateSticker.intensity} id="st-intensity" type="range" value={intensity} onChange={(e) => setIntensity(Number(e.target.value))} className="w-full accent-[var(--accent)]" />
@@ -1915,6 +1991,7 @@ function StickerEditor({
               ))}
             </select>
           </div>
+          </>)}
           <div className="sm:col-span-2">
             <label className={labelClass} htmlFor="st-note">備註</label>
             <input {...FIELDS.updateSticker.note} id="st-note" className={inputClass} value={note} onChange={(e) => setNote(e.target.value)} />
@@ -1930,7 +2007,7 @@ function StickerEditor({
         <fieldset disabled={!canWrite}>
           <legend className={labelClass}>這一格的檢查清單</legend>
           <div className="grid gap-2 sm:grid-cols-2">
-            {CHECK_LABELS.map(({ key, label }) => (
+            {checkLabels(project.kind).map(({ key, label }) => (
               <label key={key} className="flex cursor-pointer items-center gap-2 rounded-xl bg-[var(--bg)] px-3 py-2.5 font-bold">
                 <input
                   type="checkbox"
@@ -2092,7 +2169,9 @@ function ExportTab({
     project.tabSlot !== null && !stickers.some((s) => s.slot === project.tabSlot && s.imageUrl);
   // LT-03: any change to sources or sticker settings makes the generated
   // list stale; ZIP download is blocked until it is regenerated.
+  const isStatic = project.kind === "static";
   const signature = JSON.stringify({
+    kind: project.kind,
     main: mainSticker?.slot ?? null,
     tab: tabSticker?.slot ?? null,
     stickers: stickers.map((s) => [s.slot, s.imageUrl, s.animType, s.intensity, s.frames, s.seconds, s.loops]),
@@ -2110,8 +2189,9 @@ function ExportTab({
   // 20-60ms/frame) so a slower phone is less likely to exceed it;
   // after a completed run on this device the band is calibrated from
   // the actual elapsed time. Either way it is a reference hint only.
-  const totalFrames =
-    (mainSticker?.frames ?? 0) + stickers.reduce((sum, s) => sum + s.frames, 0);
+  const totalFrames = isStatic
+    ? stickers.length + 2
+    : (mainSticker?.frames ?? 0) + stickers.reduce((sum, s) => sum + s.frames, 0);
   const sizedStickers = stickers.filter((s) => s.imageSize);
   const avgSourceBytes = sizedStickers.length
     ? sizedStickers.reduce((sum, s) => sum + (s.imageSize ?? 0), 0) / sizedStickers.length
@@ -2141,7 +2221,7 @@ function ExportTab({
   const estHighSec = calibratedMsPerFrame
     ? Math.max(estLowSec + 1, Math.round((totalFrames * calibratedMsPerFrame * bandHigh) / 1000))
     : Math.max(estLowSec + 1, Math.round((totalFrames * (complexSources ? 135 : 90)) / 1000));
-  const highFrameStickers = stickers.filter((s) => s.frames >= 16);
+  const highFrameStickers = isStatic ? [] : stickers.filter((s) => s.frames >= 16);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
 
   const generate = async () => {
@@ -2178,13 +2258,17 @@ function ExportTab({
       out.push({
         name: "main.png",
         size: await cacheBlob("main.png", () =>
-          buildApng(mainSticker.imageUrl!, 240, 240, mainSticker, { signal: controller.signal }),
+          isStatic
+            ? buildStaticPng(mainSticker.imageUrl!, 240, 240, { signal: controller.signal })
+            : buildApng(mainSticker.imageUrl!, 240, 240, mainSticker, { signal: controller.signal }),
         ),
-        meta: `主圖 240×240・第 ${mainSticker.slot} 格・${mainSticker.frames} 格・${mainSticker.seconds} 秒×${mainSticker.loops}`,
+        meta: isStatic
+          ? `主圖 240×240 靜態 PNG・第 ${mainSticker.slot} 格`
+          : `主圖 240×240・第 ${mainSticker.slot} 格・${mainSticker.frames} 格・${mainSticker.seconds} 秒×${mainSticker.loops}`,
         kind: "main",
         slot: mainSticker.slot,
       });
-      framesDone += mainSticker.frames;
+      framesDone += isStatic ? 1 : mainSticker.frames;
       tick("main.png 完成");
       labeling("tab.png");
       out.push({
@@ -2200,23 +2284,30 @@ function ExportTab({
       for (const s of stickers) {
         if (!s.imageUrl) continue;
         labeling(`${String(s.slot).padStart(2, "0")}.png`);
+        let meta = `320×270・${s.frames} 格・${s.seconds} 秒×${s.loops} 循環・${ANIM_LABELS[s.animType]}`;
+        const size = await cacheBlob(`${String(s.slot).padStart(2, "0")}.png`, async () => {
+          if (isStatic) {
+            const built = await buildStaticStickerPng(s.imageUrl!, { signal: controller.signal });
+            meta = `靜態 PNG ${built.width}×${built.height}（最大 370×320、偶數、約 10px 留白）`;
+            return built.blob;
+          }
+          return buildApng(s.imageUrl!, 320, 270, s, { signal: controller.signal });
+        });
         out.push({
           name: `${String(s.slot).padStart(2, "0")}.png`,
-          size: await cacheBlob(`${String(s.slot).padStart(2, "0")}.png`, () =>
-            buildApng(s.imageUrl!, 320, 270, s, { signal: controller.signal }),
-          ),
-          meta: `320×270・${s.frames} 格・${s.seconds} 秒×${s.loops} 循環・${ANIM_LABELS[s.animType]}`,
+          size,
+          meta,
           kind: "sticker",
           slot: s.slot,
         });
-        framesDone += s.frames;
+        framesDone += isStatic ? 1 : s.frames;
         tick(`${String(s.slot).padStart(2, "0")}.png 完成`);
       }
       setEntries(out);
       setGeneratedSignature(signature);
       const seconds = (performance.now() - startedAt) / 1000;
       setLastRun({ label: "產生匯出清單", seconds });
-      if (totalFrames > 0) {
+      if (!isStatic && totalFrames > 0) {
         const msPerFrame = (seconds * 1000) / totalFrames;
         if (parseCalibratedMsPerFrame(String(msPerFrame)) !== null) {
           const bucket = complexSources ? "complex" : "flat";
@@ -2227,7 +2318,7 @@ function ExportTab({
       const over = out.filter((e) => e.size > ONE_MB);
       notify(
         over.length > 0
-          ? `${over.map((e) => e.name).join("、")} 超過 1MB，請減少格數或強度後重新產生（耗時 ${seconds.toFixed(1)} 秒）`
+          ? `${over.map((e) => e.name).join("、")} 超過 1MB，${isStatic ? "請換較簡單的圖或先去背後" : "請減少格數或強度後"}重新產生（耗時 ${seconds.toFixed(1)} 秒）`
           : `匯出清單已產生，規格檢查通過（耗時 ${seconds.toFixed(1)} 秒）`,
       );
     } catch (e) {
@@ -2257,14 +2348,16 @@ function ExportTab({
     const source = stickers.find((s) => s.slot === entry.slot);
     if (!source?.imageUrl) throw new Error(`第 ${entry.slot} 格圖片已不存在，請重新產生清單`);
     const blob =
-      entry.kind === "main"
-        ? await buildApng(source.imageUrl, 240, 240, source, { signal })
-        : entry.kind === "tab"
-          ? await buildStaticPng(source.imageUrl, 96, 74, { signal })
-          : await buildApng(source.imageUrl, 320, 270, source, { signal });
+      entry.kind === "tab" || (isStatic && entry.kind === "main")
+        ? await buildStaticPng(source.imageUrl, entry.kind === "main" ? 240 : 96, entry.kind === "main" ? 240 : 74, { signal })
+        : entry.kind === "main"
+          ? await buildApng(source.imageUrl, 240, 240, source, { signal })
+          : isStatic
+            ? (await buildStaticStickerPng(source.imageUrl, { signal })).blob
+            : await buildApng(source.imageUrl, 320, 270, source, { signal });
     // Re-verify against the 1MB limit and keep metadata truthful.
     if (blob.size > ONE_MB) {
-      throw new Error(`${entry.name} 重新產生後 ${formatBytes(blob.size)} 超過 1MB，請減少格數或強度後重新產生清單`);
+      throw new Error(`${entry.name} 重新產生後 ${formatBytes(blob.size)} 超過 1MB，${isStatic ? "請換較簡單的圖或先去背後" : "請減少格數或強度後"}重新產生清單`);
     }
     if (blob.size !== entry.size) {
       setEntries((prev) =>
@@ -2357,7 +2450,7 @@ function ExportTab({
           )}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className={labelClass} htmlFor="main-slot">主圖來源（240×240 APNG）</label>
+              <label className={labelClass} htmlFor="main-slot">主圖來源（240×240 {isStatic ? "PNG" : "APNG"}）</label>
               <select
                 id="main-slot"
                 className={inputClass}
@@ -2372,7 +2465,7 @@ function ExportTab({
               </select>
               <div className={`mt-2 flex aspect-square items-end justify-center overflow-hidden rounded-2xl [container-type:inline-size] ${bgClass(previewBg)}`}>
                 {mainSticker?.imageUrl && (
-                  <img src={mainSticker.imageUrl} alt="主圖預覽" className="sticker-anim object-contain" style={animStyle(mainSticker, true)} />
+                  <img src={mainSticker.imageUrl} alt="主圖預覽" className={isStatic ? "max-h-[92%] max-w-[92%] object-contain" : "sticker-anim object-contain"} style={isStatic ? undefined : animStyle(mainSticker, true)} />
                 )}
               </div>
             </div>
@@ -2401,16 +2494,26 @@ function ExportTab({
         </div>
 
         <div className="rounded-3xl bg-[var(--surface)] p-4 shadow-sm">
-          <h3 className="mb-2 font-black">LINE 動態貼圖規格</h3>
-          <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed">
-            <li>張數 8／16／24 張，最大 320×270，寬或高至少一邊 270px</li>
-            <li>每張 5–20 格，播放秒數為整數，秒數 × 循環 ≤ 4 秒</li>
-            <li>每檔 ≤ 1MB，ZIP ≤ 60MB，透明背景</li>
-            <li>主圖 240×240 APNG，標籤圖 96×74 PNG</li>
-            <li>ZIP 根目錄放 main.png、tab.png、01.png…，不要子資料夾</li>
-          </ul>
-          <a href={GUIDELINE_URL} target="_blank" rel="noreferrer" className="mt-2 inline-block font-black text-[var(--accent-deep)] underline">
-            LINE 官方製作準則 ↗
+          <h3 className="mb-2 font-black">LINE {KIND_LABELS[project.kind]}貼圖規格</h3>
+          {isStatic ? (
+            <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed">
+              <li>張數 8／16／24 張（官方靜態另支援 32／40 張），最大 370×320 PNG</li>
+              <li>寬高為偶數，四周約 10px 留白，透明背景</li>
+              <li>每檔 ≤ 1MB，ZIP ≤ 60MB</li>
+              <li>主圖 240×240 PNG，標籤圖 96×74 PNG</li>
+              <li>ZIP 根目錄放 main.png、tab.png、01.png…，不要子資料夾</li>
+            </ul>
+          ) : (
+            <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed">
+              <li>張數 8／16／24 張，最大 320×270，寬或高至少一邊 270px</li>
+              <li>每張 5–20 格，播放秒數為整數，秒數 × 循環 ≤ 4 秒</li>
+              <li>每檔 ≤ 1MB，ZIP ≤ 60MB，透明背景</li>
+              <li>主圖 240×240 APNG，標籤圖 96×74 PNG</li>
+              <li>ZIP 根目錄放 main.png、tab.png、01.png…，不要子資料夾</li>
+            </ul>
+          )}
+          <a href={GUIDELINE_URLS[project.kind]} target="_blank" rel="noreferrer" className="mt-2 inline-block font-black text-[var(--accent-deep)] underline">
+            LINE 官方{KIND_LABELS[project.kind]}貼圖製作準則 ↗
           </a>
           <p className="mt-2 rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-sm font-bold">
             送審提醒：若圖片由 AI 生成，送審時要誠實申報 AI 使用。
@@ -2434,7 +2537,7 @@ function ExportTab({
         )}
         {missing.length === 0 && (
           <p className="mt-2 text-sm text-[var(--dim)]">
-            預估：共 {totalFrames} 格畫面要編碼{complexSources ? "，原圖平均偏大、畫面較複雜" : ""}，
+            預估：共 {totalFrames} {isStatic ? "檔靜態 PNG" : "格畫面"}要編碼{complexSources ? "，原圖平均偏大、畫面較複雜" : ""}，
             約 {estLowSec}–{estHighSec} 秒
             {calibratedMsPerFrame
               ? borrowedCalibration

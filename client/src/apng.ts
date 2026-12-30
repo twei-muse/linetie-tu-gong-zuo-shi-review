@@ -321,6 +321,36 @@ export async function buildStaticPng(
   return new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" });
 }
 
+/** Static LINE sticker PNG: fitted inside 370×320 with ~10px margin,
+ * even width/height, transparency preserved, never upscaled. */
+export async function buildStaticStickerPng(
+  imageUrl: string,
+  options: ExportOptions = {},
+): Promise<{ blob: Blob; width: number; height: number }> {
+  throwIfAborted(options.signal);
+  const img = await imageFromUrl(imageUrl);
+  throwIfAborted(options.signal);
+  const margin = 10;
+  const scale = Math.min(
+    (370 - margin * 2) / img.naturalWidth,
+    (320 - margin * 2) / img.naturalHeight,
+    1,
+  );
+  const drawW = Math.max(1, Math.floor(img.naturalWidth * scale));
+  const drawH = Math.max(1, Math.floor(img.naturalHeight * scale));
+  const even = (v: number, max: number) => Math.min(max, v % 2 === 0 ? v : v + 1);
+  const width = even(drawW + margin * 2, 370);
+  const height = even(drawH + margin * 2, 320);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("無法建立畫布");
+  ctx.drawImage(img, (width - drawW) / 2, (height - drawH) / 2, drawW, drawH);
+  const bytes = await canvasPngBytes(canvas);
+  return { blob: new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" }), width, height };
+}
+
 // --- ZIP (stored entries; PNG data is already compressed) ---
 
 export interface ZipEntry {
