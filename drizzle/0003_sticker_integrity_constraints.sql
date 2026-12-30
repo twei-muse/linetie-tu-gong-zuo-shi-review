@@ -1,3 +1,18 @@
+CREATE TABLE pending_blob_deletes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  blob_key TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+--> statement-breakpoint
+INSERT OR IGNORE INTO pending_blob_deletes (blob_key, created_at)
+SELECT image_blob_key, CAST(strftime('%s', 'now') AS INTEGER) * 1000
+FROM stickers
+WHERE image_blob_key IS NOT NULL
+  AND (
+    project_id NOT IN (SELECT id FROM projects)
+    OR id NOT IN (SELECT MAX(id) FROM stickers GROUP BY project_id, slot)
+  );
+--> statement-breakpoint
 CREATE TABLE stickers_new (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -27,14 +42,38 @@ FROM stickers
 WHERE project_id IN (SELECT id FROM projects)
   AND id IN (SELECT MAX(id) FROM stickers GROUP BY project_id, slot);
 --> statement-breakpoint
+UPDATE stickers_new
+SET phrase = COALESCE(
+  NULLIF(phrase, ''),
+  (SELECT s.phrase FROM stickers s
+   WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+     AND s.id <> stickers_new.id AND s.phrase <> ''
+   ORDER BY s.id DESC LIMIT 1),
+  phrase
+);
+--> statement-breakpoint
+UPDATE stickers_new
+SET expression = COALESCE(
+  NULLIF(expression, ''),
+  (SELECT s.expression FROM stickers s
+   WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+     AND s.id <> stickers_new.id AND s.expression <> ''
+   ORDER BY s.id DESC LIMIT 1),
+  expression
+);
+--> statement-breakpoint
+UPDATE stickers_new
+SET note = COALESCE(
+  NULLIF(note, ''),
+  (SELECT s.note FROM stickers s
+   WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+     AND s.id <> stickers_new.id AND s.note <> ''
+   ORDER BY s.id DESC LIMIT 1),
+  note
+);
+--> statement-breakpoint
 DROP TABLE stickers;
 --> statement-breakpoint
 ALTER TABLE stickers_new RENAME TO stickers;
 --> statement-breakpoint
 CREATE INDEX stickers_project_idx ON stickers (project_id, slot);
---> statement-breakpoint
-CREATE TABLE pending_blob_deletes (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  blob_key TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL
-);

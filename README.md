@@ -61,3 +61,10 @@ bun run typecheck
 ## 執行環境補充（LT-13）
 
 `package.json` 中 `@hatch/space-sdk` 使用本機絕對路徑依賴 `file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz`，這是 Muse 平台提供的 SDK tarball，只存在於 Muse 主機上；在其他機器上 clone 此 repo 會因找不到該路徑而無法安裝。要移植到一般環境，需把 `@hatch/space-sdk` 換成公開 registry 版本（若有）或自行實作 `defineAction`／`ctx.db`／`ctx.blobs` 等 SDK 介面。其餘依賴（react、@tanstack/react-query、drizzle-orm、zod、tailwindcss）皆為 npm registry 公開版本。
+
+## 行為備註（W-LT2-01~07 修正）
+
+- 寫入權限：owner／edit 可寫，view 唯讀；無 viewer 的寫入一律拒絕（server action 逐一檢查）。唯讀者在權限載入完成前不會看到可寫入口，拖放／貼上同樣停用。
+- 刪除／減少張數時，blob 清理以 pending_blob_deletes 追蹤並有寬限期與引用再確認，避免刪到上傳中的圖片或留下未追蹤孤兒。
+- Migration 0003 為 stickers 加 FK 與 (project_id, slot) unique：每組重複 slot 保留 id 最大（最新）一列，phrase／expression／note 為空時從被丟棄舊列補回最新非空值；被丟棄列的 image_blob_key 先寫入 pending_blob_deletes 再清理。正式資料庫套用時為 0 專案、0 貼圖格，無資料被丟棄。
+- 版本衝突檢查為必填（expectedUpdatedAt），設定儲存成功後才提示已儲存；圖片上傳會解碼驗證實際尺寸；匯出逐張處理並支援取消。

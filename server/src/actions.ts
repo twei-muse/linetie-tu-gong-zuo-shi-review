@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 const DEFAULT_PHRASES = [
@@ -151,25 +151,83 @@ function nextTimestamp(prev?: Date): Date {
 async function deleteBlobTracked(ctx: Ctx, key: string) {
   try {
     await ctx.blobs.delete(key);
-  } catch {
     await ctx
       .db<typeof schema>()
-      .insert(schema.pendingBlobDeletes)
-      .values({ blobKey: key })
-      .onConflictDoNothing()
+      .delete(schema.pendingBlobDeletes)
+      .where(eq(schema.pendingBlobDeletes.blobKey, key))
       .catch(() => undefined);
+  } catch (deleteError) {
+    try {
+      await ctx
+        .db<typeof schema>()
+        .insert(schema.pendingBlobDeletes)
+        .values({ blobKey: key })
+        .onConflictDoNothing();
+    } catch {
+      // W-LT2-01: never swallow a double failure silently.
+      throw new Error(
+        `舊圖片清理失敗且無法記錄待清理清單（${key}），請稍後再操作一次觸發清理：${
+          deleteError instanceof Error ? deleteError.message : "未知錯誤"
+        }`,
+      );
+    }
+  }
+}
+
+/** W-LT2-01 sweep: after a delete/shrink, any blob under the project
+ * prefix that no remaining sticker references (e.g. a concurrent upload
+ * that switched in after the key snapshot) is recorded for cleanup.
+ * processPendingBlobDeletes rechecks references before deleting, so a
+ * blob that becomes referenced in the meantime is never removed. */
+async function sweepProjectBlobs(ctx: Ctx, projectId: number) {
+  const db = ctx.db<typeof schema>();
+  const remaining = await db
+    .select({ key: schema.stickers.imageBlobKey })
+    .from(schema.stickers)
+    .where(eq(schema.stickers.projectId, projectId));
+  const referenced = new Set(remaining.map((r) => r.key).filter(Boolean));
+  const listed = await ctx.blobs.list(`stickers/${projectId}/`).catch(() => []);
+  for (const item of listed) {
+    if (!referenced.has(item.key)) {
+      await db
+        .insert(schema.pendingBlobDeletes)
+        .values({ blobKey: item.key })
+        .onConflictDoNothing()
+        .catch(() => undefined);
+    }
   }
 }
 
 async function processPendingBlobDeletes(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.pendingBlobDeletes).limit(20).catch(() => []);
+  // Grace period: a sweep candidate may belong to an upload still in
+  // flight; only delete records older than two minutes, by which time
+  // the upload has either referenced the blob (recheck below protects
+  // it) or failed and compensated.
+  const cutoff = new Date(Date.now() - 120_000);
+  const rows = await db
+    .select()
+    .from(schema.pendingBlobDeletes)
+    .where(lt(schema.pendingBlobDeletes.createdAt, cutoff))
+    .limit(20)
+    .catch(() => []);
   for (const row of rows) {
+    // Never delete a blob a sticker currently references (it may have
+    // become live again after being recorded as a sweep candidate).
+    const [ref] = await db
+      .select({ id: schema.stickers.id })
+      .from(schema.stickers)
+      .where(eq(schema.stickers.imageBlobKey, row.blobKey));
+    if (ref) {
+      await db.delete(schema.pendingBlobDeletes).where(eq(schema.pendingBlobDeletes.id, row.id));
+      continue;
+    }
     try {
       await ctx.blobs.delete(row.blobKey);
       await db.delete(schema.pendingBlobDeletes).where(eq(schema.pendingBlobDeletes.id, row.id));
     } catch {
-      // Still failing; leave the row for the next write to retry.
+      // Still failing; the row stays as the tracked retry record and is
+      // retried on the next write instead of being swallowed.
     }
   }
 }
@@ -256,6 +314,126 @@ function actualDimensions(bytes: Uint8Array, mime: ImageMime): { width: number; 
   return null;
 }
 
+
+// W-LT2-05: structural validation beyond the header. PNG chunks are
+// CRC-checked and the IDAT stream is actually inflated and size-checked;
+// JPEG must contain SOF+SOS+EOI; WebP RIFF/chunk sizes must be consistent.
+// A forged header with a corrupt body is rejected here, not at export.
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = (CRC_TABLE[(crc ^ (bytes[i] ?? 0)) & 0xff] ?? 0) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+async function validateImageStructure(
+  bytes: Uint8Array,
+  mime: ImageMime,
+  dims: { width: number; height: number },
+): Promise<void> {
+  const fail = () => {
+    throw new Error("圖片內容損壞或不完整，請重新輸出原圖後再上傳");
+  };
+  if (mime === "image/png") {
+    let offset = 8;
+    let seenIhdr = false;
+    let seenIend = false;
+    let bitDepth = 8;
+    let colorType = 6;
+    let interlace = 0;
+    const idatParts: Uint8Array[] = [];
+    while (offset + 12 <= bytes.length) {
+      const length = readU32be(bytes, offset);
+      const type = String.fromCharCode(
+        bytes[offset + 4] ?? 0, bytes[offset + 5] ?? 0,
+        bytes[offset + 6] ?? 0, bytes[offset + 7] ?? 0,
+      );
+      if (offset + 12 + length > bytes.length) fail();
+      const crcExpected = readU32be(bytes, offset + 8 + length);
+      if (crc32(bytes.slice(offset + 4, offset + 8 + length)) !== crcExpected) fail();
+      if (!seenIhdr && type !== "IHDR") fail();
+      if (type === "IHDR") {
+        seenIhdr = true;
+        bitDepth = bytes[offset + 16] ?? 8;
+        colorType = bytes[offset + 17] ?? 6;
+        interlace = bytes[offset + 20] ?? 0;
+        if (![1, 2, 4, 8, 16].includes(bitDepth) || ![0, 2, 3, 4, 6].includes(colorType)) fail();
+      }
+      if (type === "IDAT") idatParts.push(bytes.slice(offset + 8, offset + 8 + length));
+      if (type === "IEND") {
+        seenIend = true;
+        break;
+      }
+      offset += 12 + length;
+    }
+    if (!seenIhdr || !seenIend || idatParts.length === 0) fail();
+    const idat = new Uint8Array(idatParts.reduce((sum, part) => sum + part.length, 0));
+    let pos = 0;
+    for (const part of idatParts) {
+      idat.set(part, pos);
+      pos += part.length;
+    }
+    let inflated: Uint8Array;
+    try {
+      const stream = new Blob([idat.buffer as ArrayBuffer])
+        .stream()
+        .pipeThrough(new DecompressionStream("deflate"));
+      inflated = new Uint8Array(await new Response(stream).arrayBuffer());
+    } catch {
+      fail();
+      return;
+    }
+    if (interlace === 0) {
+      const channels = colorType === 0 || colorType === 3 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : 4;
+      const rowBytes = Math.ceil((dims.width * channels * bitDepth) / 8);
+      if (inflated.length !== dims.height * (1 + rowBytes)) fail();
+    } else if (inflated.length === 0) {
+      fail();
+    }
+    return;
+  }
+  if (mime === "image/jpeg") {
+    if (bytes.length < 4 || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) fail();
+    let offset = 2;
+    let seenSof = false;
+    let seenSos = false;
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) fail();
+      const marker = bytes[offset + 1] ?? 0;
+      if (marker === 0xd9) break;
+      if (marker === 0xda) {
+        seenSos = true;
+        break; // entropy-coded data follows until EOI (checked above)
+      }
+      const length = ((bytes[offset + 2] ?? 0) << 8) | (bytes[offset + 3] ?? 0);
+      if (length < 2 || offset + 2 + length > bytes.length) fail();
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        seenSof = true;
+      }
+      offset += 2 + length;
+    }
+    if (!seenSof || !seenSos) fail();
+    return;
+  }
+  // WebP: RIFF size must cover the file and the first chunk must fit.
+  const riffSize =
+    (bytes[4] ?? 0) | ((bytes[5] ?? 0) << 8) | ((bytes[6] ?? 0) << 16) | ((bytes[7] ?? 0) << 24);
+  if (riffSize + 8 > bytes.length || riffSize < 12) fail();
+  const chunkSize =
+    (bytes[16] ?? 0) | ((bytes[17] ?? 0) << 8) | ((bytes[18] ?? 0) << 16) | ((bytes[19] ?? 0) << 24);
+  if (20 + chunkSize > riffSize + 8) fail();
+}
+
 const MAX_IMAGE_PIXELS = 25_000_000;
 
 export const Actions = {
@@ -276,7 +454,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       // LT-12: progress aggregated in SQL instead of loading every sticker.
       const checkSum = (key: string) =>
-        sql<number>`coalesce(sum(coalesce(json_extract(${schema.stickers.checks}, ${"$." + key}), 0)), 0)`;
+        sql<number>`coalesce(sum(case when json_valid(${schema.stickers.checks}) then coalesce(json_extract(${schema.stickers.checks}, ${"$." + key}), 0) else 0 end), 0)`;
       const rows = await db
         .select({
           id: schema.projects.id,
@@ -394,7 +572,7 @@ export const Actions = {
       mainSlot: z.number().int().min(1).max(24).nullable(),
       tabSlot: z.number().int().min(1).max(24).nullable(),
       submission: submissionSchema,
-      expectedUpdatedAt: z.string().optional(),
+      expectedUpdatedAt: z.string().min(1, "缺少版本資訊，請重新整理後再儲存"),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -430,9 +608,10 @@ export const Actions = {
           updatedAt: nextTimestamp(existing.updatedAt),
         })
         .where(
-          expected && !Number.isNaN(expected.getTime())
-            ? and(eq(schema.projects.id, args.id), eq(schema.projects.updatedAt, expected))
-            : eq(schema.projects.id, args.id),
+          and(
+            eq(schema.projects.id, args.id),
+            eq(schema.projects.updatedAt, expected && !Number.isNaN(expected.getTime()) ? expected : new Date(0)),
+          ),
         )
         .returning();
       if (!row) throw new Error("專案已被其他人修改，請重新整理後再儲存，避免覆蓋對方的變更");
@@ -474,7 +653,9 @@ export const Actions = {
           .from(schema.stickers)
           .where(and(eq(schema.stickers.projectId, args.id), gt(schema.stickers.slot, args.stickerCount)));
         const tailKeys = tail.map((s) => s.imageBlobKey).filter((k): k is string => Boolean(k));
-        // DB first (atomic), blobs after commit.
+        // DB first (atomic, including pending-cleanup records for the
+        // tail keys), blobs after commit, then a sweep for any blob a
+        // concurrent upload switched in after the snapshot.
         await db.batch([
           db
             .delete(schema.stickers)
@@ -489,7 +670,15 @@ export const Actions = {
             })
             .where(eq(schema.projects.id, args.id)),
         ]);
-        for (const key of tailKeys) await deleteBlobTracked(ctx, key);
+        for (const key of tailKeys) {
+          await db
+            .insert(schema.pendingBlobDeletes)
+            .values({ blobKey: key })
+            .onConflictDoNothing()
+            .catch(() => undefined);
+        }
+        await sweepProjectBlobs(ctx, args.id);
+        await processPendingBlobDeletes(ctx);
       }
       ctx.invalidateQueries();
       return { ok: true };
@@ -517,7 +706,15 @@ export const Actions = {
         db.delete(schema.stickers).where(eq(schema.stickers.projectId, args.id)),
         db.delete(schema.projects).where(eq(schema.projects.id, args.id)),
       ]);
-      for (const key of keys) await deleteBlobTracked(ctx, key);
+      for (const key of keys) {
+        await db
+          .insert(schema.pendingBlobDeletes)
+          .values({ blobKey: key })
+          .onConflictDoNothing()
+          .catch(() => undefined);
+      }
+      await sweepProjectBlobs(ctx, args.id);
+      await processPendingBlobDeletes(ctx);
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -536,7 +733,7 @@ export const Actions = {
       loops: z.number().int().min(1).max(4),
       note: z.string().max(500),
       checks: checksSchema,
-      expectedUpdatedAt: z.string().optional(),
+      expectedUpdatedAt: z.string().min(1, "缺少版本資訊，請重新整理後再儲存"),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -548,7 +745,8 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [existing] = await db.select().from(schema.stickers).where(eq(schema.stickers.id, args.id));
       if (!existing) throw new Error("找不到貼圖格，可能已被刪除");
-      const expected = args.expectedUpdatedAt ? new Date(args.expectedUpdatedAt) : null;
+      const expected = new Date(args.expectedUpdatedAt);
+      const newUpdatedAt = nextTimestamp(existing.updatedAt);
       const [updated, touched] = await db.batch([
         db
           .update(schema.stickers)
@@ -562,18 +760,25 @@ export const Actions = {
             loops: args.loops,
             note: args.note,
             checks: JSON.stringify(args.checks),
-            updatedAt: nextTimestamp(existing.updatedAt),
+            updatedAt: newUpdatedAt,
           })
           .where(
-            expected && !Number.isNaN(expected.getTime())
-              ? and(eq(schema.stickers.id, args.id), eq(schema.stickers.updatedAt, expected))
-              : eq(schema.stickers.id, args.id),
+            and(
+              eq(schema.stickers.id, args.id),
+              eq(schema.stickers.updatedAt, Number.isNaN(expected.getTime()) ? new Date(0) : expected),
+            ),
           )
           .returning(),
+        // W-LT2-03: touch only if the conditional update actually landed.
         db
           .update(schema.projects)
           .set({ updatedAt: new Date() })
-          .where(eq(schema.projects.id, existing.projectId))
+          .where(
+            and(
+              eq(schema.projects.id, existing.projectId),
+              sql`exists (select 1 from stickers where id = ${args.id} and updated_at = ${newUpdatedAt.getTime()})`,
+            ),
+          )
           .returning(),
       ]);
       void touched;
@@ -635,6 +840,7 @@ export const Actions = {
       if (dims.width * dims.height > MAX_IMAGE_PIXELS) {
         throw new Error("圖片像素太大（上限 2500 萬像素），請縮小後再上傳");
       }
+      await validateImageStructure(bytes, sniffed, dims);
       const ext = sniffed === "image/png" ? "png" : sniffed === "image/webp" ? "webp" : "jpg";
       // LT-12: random key, not just Date.now().
       const key = `stickers/${row.projectId}/${row.slot}-${crypto.randomUUID()}.${ext}`;
@@ -667,7 +873,12 @@ export const Actions = {
           db
             .update(schema.projects)
             .set({ updatedAt: new Date() })
-            .where(eq(schema.projects.id, row.projectId))
+            .where(
+              and(
+                eq(schema.projects.id, row.projectId),
+                sql`exists (select 1 from stickers where id = ${args.stickerId} and image_blob_key = ${key})`,
+              ),
+            )
             .returning(),
         ]);
         if (!updated[0]) {
@@ -701,6 +912,7 @@ export const Actions = {
       if (!row) throw new Error("找不到貼圖格，可能已被刪除");
       if (!row.imageBlobKey) return { ok: true };
       const oldKey = row.imageBlobKey;
+      const newUpdatedAt = nextTimestamp(row.updatedAt);
       // LT-02/LT-06: clear the slot and any main/tab pointer to it in one
       // atomic batch, then delete the blob.
       const [updated] = await db.batch([
@@ -713,7 +925,7 @@ export const Actions = {
             imageWidth: null,
             imageHeight: null,
             imageSize: null,
-            updatedAt: nextTimestamp(row.updatedAt),
+            updatedAt: newUpdatedAt,
           })
           .where(and(eq(schema.stickers.id, args.stickerId), eq(schema.stickers.imageBlobKey, oldKey)))
           .returning(),
@@ -724,7 +936,12 @@ export const Actions = {
             tabSlot: sql<number | null>`case when ${schema.projects.tabSlot} = ${row.slot} then null else ${schema.projects.tabSlot} end`,
             updatedAt: new Date(),
           })
-          .where(eq(schema.projects.id, row.projectId))
+          .where(
+            and(
+              eq(schema.projects.id, row.projectId),
+              sql`exists (select 1 from stickers where id = ${args.stickerId} and image_blob_key is null and updated_at = ${newUpdatedAt.getTime()})`,
+            ),
+          )
           .returning(),
       ]);
       if (!updated[0]) throw new Error("這一格的圖片剛被其他人更換，請重新整理後再操作");

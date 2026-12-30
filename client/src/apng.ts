@@ -277,8 +277,15 @@ export async function buildApng(
 }
 
 /** Static PNG fitted into w×h transparent canvas (tab image). */
-export async function buildStaticPng(imageUrl: string, w: number, h: number): Promise<Blob> {
+export async function buildStaticPng(
+  imageUrl: string,
+  w: number,
+  h: number,
+  options: ExportOptions = {},
+): Promise<Blob> {
+  throwIfAborted(options.signal);
   const img = await imageFromUrl(imageUrl);
+  throwIfAborted(options.signal);
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
@@ -306,7 +313,10 @@ export async function buildZip(entries: ZipEntry[], options: ExportOptions = {})
     ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
   const dosDate =
     (((now.getFullYear() - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0xf) << 5) | (now.getDate() & 0x1f);
-  const localParts: Uint8Array[] = [];
+  // W-LT2-06: assemble the ZIP from Blob parts (headers + the entry
+  // blobs themselves) instead of copying every entry into one big
+  // Uint8Array; peak memory is one entry (for its CRC) at a time.
+  const parts: BlobPart[] = [];
   const centralParts: Uint8Array[] = [];
   let offset = 0;
   const u16le = (v: number) => new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
@@ -332,7 +342,7 @@ export async function buildZip(entries: ZipEntry[], options: ExportOptions = {})
       u16le(0),
       nameBytes,
     ]);
-    localParts.push(local, data);
+    parts.push(local.buffer as ArrayBuffer, entry.blob);
     centralParts.push(
       concat([
         u32le(0x02014b50),
@@ -361,6 +371,7 @@ export async function buildZip(entries: ZipEntry[], options: ExportOptions = {})
     await yieldToMain();
   }
   const central = concat(centralParts);
+  parts.push(central.buffer as ArrayBuffer);
   const end = concat([
     u32le(0x06054b50),
     u16le(0),
@@ -371,8 +382,8 @@ export async function buildZip(entries: ZipEntry[], options: ExportOptions = {})
     u32le(offset),
     u16le(0),
   ]);
-  const bytes = concat([...localParts, central, end]);
-  return new Blob([bytes.buffer as ArrayBuffer], { type: "application/zip" });
+  parts.push(end.buffer as ArrayBuffer);
+  return new Blob(parts, { type: "application/zip" });
 }
 
 export function downloadBlob(blob: Blob, filename: string) {

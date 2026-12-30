@@ -158,7 +158,7 @@ export function App() {
 
   const projectsQuery = useQuery({ queryKey: ["projects"], queryFn: () => api.listProjects({}) });
   const projects = projectsQuery.data?.projects ?? [];
-  const canWrite = projectsQuery.data?.canWrite ?? true;
+  const canWrite = projectsQuery.data?.canWrite ?? false;
   const activeId = selectedId && projects.some((p) => p.id === selectedId) ? selectedId : (projects[0]?.id ?? null);
 
   const detailQuery = useQuery({
@@ -212,6 +212,10 @@ export function App() {
   });
 
   const handleFiles = (stickerId: number, files: FileList | File[]) => {
+    if (!canWrite) {
+      setToast("唯讀權限不能上傳圖片");
+      return;
+    }
     const file = Array.from(files).find((f) => f.type.startsWith("image/"));
     if (!file) {
       setToast("沒有找到圖片檔案，請選 PNG／JPG／WebP");
@@ -226,9 +230,13 @@ export function App() {
     onError: (error) => setToast(error instanceof Error ? error.message : "儲存失敗"),
   });
 
-  const saveProject = (patch: Partial<Omit<ProjectDetail, "id" | "createdAt" | "updatedAt" | "stickerCount">>) => {
+  const saveProject = (
+    patch: Partial<Omit<ProjectDetail, "id" | "createdAt" | "updatedAt" | "stickerCount">>,
+    onSuccess?: () => void,
+  ) => {
     if (!project) return;
-    saveProjectMutation.mutate({
+    saveProjectMutation.mutate(
+      {
       id: project.id,
       title: patch.title ?? project.title,
       character: patch.character ?? project.character,
@@ -237,8 +245,10 @@ export function App() {
       mainSlot: patch.mainSlot !== undefined ? patch.mainSlot : project.mainSlot,
       tabSlot: patch.tabSlot !== undefined ? patch.tabSlot : project.tabSlot,
       submission: patch.submission ?? project.submission,
-      expectedUpdatedAt: project.updatedAt,
-    });
+        expectedUpdatedAt: project.updatedAt,
+      },
+      { onSuccess: () => onSuccess?.() },
+    );
   };
 
   const imagesDone = stickers.filter((s) => s.imageUrl).length;
@@ -1125,7 +1135,7 @@ function ExportTab({
   project: ProjectDetail;
   stickers: Sticker[];
   previewBg: PreviewBg;
-  saveProject: (patch: Partial<Omit<ProjectDetail, "id" | "createdAt" | "updatedAt" | "stickerCount">>) => void;
+  saveProject: (patch: Partial<Omit<ProjectDetail, "id" | "createdAt" | "updatedAt" | "stickerCount">>, onSuccess?: () => void) => void;
   notify: (msg: string) => void;
 }) {
   const [entries, setEntries] = useState<ExportEntry[] | null>(null);
@@ -1174,28 +1184,32 @@ function ExportTab({
       done += 1;
       setProgress({ done, total, label });
     };
+    const labeling = (label: string) => setProgress({ done, total, label });
     try {
       const out: ExportEntry[] = [];
-      setProgress({ done: 0, total, label: "main.png" });
+      labeling("main.png");
       out.push({
         name: "main.png",
         blob: await buildApng(mainSticker.imageUrl, 240, 240, mainSticker, { signal: controller.signal }),
         meta: `主圖 240×240・第 ${mainSticker.slot} 格・${mainSticker.frames} 格・${mainSticker.seconds} 秒×${mainSticker.loops}`,
       });
-      tick("tab.png");
+      tick("main.png 完成");
+      labeling("tab.png");
       out.push({
         name: "tab.png",
-        blob: await buildStaticPng(tabSticker.imageUrl, 96, 74),
+        blob: await buildStaticPng(tabSticker.imageUrl, 96, 74, { signal: controller.signal }),
         meta: `標籤圖 96×74・第 ${tabSticker.slot} 格・靜態 PNG`,
       });
+      tick("tab.png 完成");
       for (const s of stickers) {
         if (!s.imageUrl) continue;
-        tick(`${String(s.slot).padStart(2, "0")}.png`);
+        labeling(`${String(s.slot).padStart(2, "0")}.png`);
         out.push({
           name: `${String(s.slot).padStart(2, "0")}.png`,
           blob: await buildApng(s.imageUrl, 320, 270, s, { signal: controller.signal }),
           meta: `320×270・${s.frames} 格・${s.seconds} 秒×${s.loops} 循環・${ANIM_LABELS[s.animType]}`,
         });
+        tick(`${String(s.slot).padStart(2, "0")}.png 完成`);
       }
       setEntries(out);
       setGeneratedSignature(signature);
@@ -1415,7 +1429,7 @@ function SettingsTab({
 }: {
   canWrite: boolean;
   project: ProjectDetail;
-  saveProject: (patch: Partial<Omit<ProjectDetail, "id" | "createdAt" | "updatedAt" | "stickerCount">>) => void;
+  saveProject: (patch: Partial<Omit<ProjectDetail, "id" | "createdAt" | "updatedAt" | "stickerCount">>, onSuccess?: () => void) => void;
   notify: (msg: string) => void;
   invalidate: () => void;
   onDeleted: () => void;
@@ -1470,8 +1484,9 @@ function SettingsTab({
             notify("請輸入專案標題");
             return;
           }
-          saveProject({ title: title.trim(), character, style, status });
-          notify("專案設定已儲存");
+          saveProject({ title: title.trim(), character, style, status }, () =>
+            notify("專案設定已儲存"),
+          );
         }}
       >
         <div>
