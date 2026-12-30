@@ -13,6 +13,7 @@ import {
   downloadBlob,
   formatBytes,
   headerDimensions,
+  MAX_UPLOAD_BYTES,
   type AnimType,
 } from "./apng";
 
@@ -119,6 +120,9 @@ function bgClass(bg: PreviewBg): string {
 }
 
 async function fileToUpload(file: File) {
+  // W-LT8-02: reject over-cap files before reading anything, on every
+  // path that reaches here (the upload mutation checks too).
+  if (file.size > MAX_UPLOAD_BYTES) throw new Error("圖片超過 12MB，請先壓縮");
   const header = await headerDimensions(file);
   if (header && header.width * header.height > 25_000_000) {
     throw new Error(`圖片 ${header.width}×${header.height} 像素太大（上限 2500 萬像素），請縮小後再上傳`);
@@ -209,7 +213,7 @@ export function App() {
       if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
         throw new Error("只接受 PNG、JPG 或 WebP 圖片");
       }
-      if (file.size > 12 * 1024 * 1024) throw new Error("圖片超過 12MB，請先壓縮");
+      if (file.size > MAX_UPLOAD_BYTES) throw new Error("圖片超過 12MB，請先壓縮");
       const { dataBase64, width, height } = await fileToUpload(file);
       return api.uploadImage({
         stickerId,
@@ -1170,6 +1174,10 @@ function ExportTab({
   const [entries, setEntries] = useState<ExportEntry[] | null>(null);
   const [generatedSignature, setGeneratedSignature] = useState("");
   const [generating, setGenerating] = useState(false);
+  // W-LT8-01: actual elapsed time of the last generate/ZIP run, shown
+  // in the UI so a real-device smoke test can record the true number
+  // instead of relying on the desktop simulation in the README.
+  const [lastRun, setLastRun] = useState<{ label: string; seconds: number } | null>(null);
   const [progress, setProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   // Generated blobs are cached until the ZIP download finishes (or the
@@ -1203,6 +1211,20 @@ function ExportTab({
   }, [stale]);
   useEffect(() => () => blobCacheRef.current.clear(), []);
   const oversize = (entries ?? []).filter((e) => e.size > ONE_MB);
+  // W-LT8-04: pre-generation estimate from total frame count and source
+  // complexity. Per-frame range brackets the desktop simulation
+  // (roughly 20-60ms/frame) with headroom for slower phones; it is an
+  // order-of-magnitude hint, not a promise (see README W-LT8-01).
+  const totalFrames =
+    (mainSticker?.frames ?? 0) + stickers.reduce((sum, s) => sum + s.frames, 0);
+  const sizedStickers = stickers.filter((s) => s.imageSize);
+  const avgSourceBytes = sizedStickers.length
+    ? sizedStickers.reduce((sum, s) => sum + (s.imageSize ?? 0), 0) / sizedStickers.length
+    : 0;
+  const complexSources = avgSourceBytes > 512 * 1024;
+  const estLowSec = Math.max(1, Math.round((totalFrames * (complexSources ? 35 : 15)) / 1000));
+  const estHighSec = Math.max(estLowSec + 1, Math.round((totalFrames * (complexSources ? 90 : 60)) / 1000));
+  const highFrameStickers = stickers.filter((s) => s.frames >= 16);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
 
   const generate = async () => {
@@ -1217,6 +1239,7 @@ function ExportTab({
     const controller = new AbortController();
     abortRef.current = controller;
     setGenerating(true);
+    const startedAt = performance.now();
     blobCacheRef.current.clear();
     const cacheBlob = async (name: string, make: () => Promise<Blob>): Promise<number> => {
       const blob = await make();
@@ -1270,15 +1293,22 @@ function ExportTab({
       }
       setEntries(out);
       setGeneratedSignature(signature);
+      const seconds = (performance.now() - startedAt) / 1000;
+      setLastRun({ label: "產生匯出清單", seconds });
       const over = out.filter((e) => e.size > ONE_MB);
       notify(
         over.length > 0
-          ? `${over.map((e) => e.name).join("、")} 超過 1MB，請減少格數或強度後重新產生`
-          : "匯出清單已產生，規格檢查通過",
+          ? `${over.map((e) => e.name).join("、")} 超過 1MB，請減少格數或強度後重新產生（耗時 ${seconds.toFixed(1)} 秒）`
+          : `匯出清單已產生，規格檢查通過（耗時 ${seconds.toFixed(1)} 秒）`,
       );
     } catch (e) {
+      // W-LT8-04: cancelling really stops (the signal is checked every
+      // frame and every file); discard the partially generated cache so
+      // blobs from these settings can never leak into a later ZIP if
+      // settings are reverted to match the old list again.
+      blobCacheRef.current.clear();
       if (e instanceof DOMException && e.name === "AbortError") {
-        notify("匯出已取消，清單未更新");
+        notify("匯出已取消，清單未更新，已產生的部分已捨棄");
       } else {
         notify(e instanceof Error ? e.message : "匯出產生失敗");
       }
@@ -1340,6 +1370,7 @@ function ExportTab({
     const controller = new AbortController();
     abortRef.current = controller;
     setGenerating(true);
+    const startedAt = performance.now();
     try {
       const builder = new ZipBuilder();
       let doneCount = 0;
@@ -1354,8 +1385,10 @@ function ExportTab({
       }
       const zip = builder.finish();
       blobCacheRef.current.clear();
+      const seconds = (performance.now() - startedAt) / 1000;
+      setLastRun({ label: "打包 ZIP", seconds });
       downloadBlob(zip, `${project.title || "line-stickers"}.zip`);
-      notify(`ZIP 已下載（${formatBytes(zip.size)}），可上傳 LINE Creators Market`);
+      notify(`ZIP 已下載（${formatBytes(zip.size)}，耗時 ${seconds.toFixed(1)} 秒），可上傳 LINE Creators Market`);
     } catch (e) {
       notify(
         e instanceof DOMException && e.name === "AbortError"
@@ -1459,6 +1492,20 @@ function ExportTab({
         {stale && (
           <p className="mt-2 rounded-xl bg-[var(--surface-alt)] px-3 py-2 font-bold text-[var(--coral)]">
             主圖／標籤來源或貼圖設定已變更，下方清單是舊的，請重新產生後再下載 ZIP。
+          </p>
+        )}
+        {missing.length === 0 && (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            預估：共 {totalFrames} 格畫面要編碼{complexSources ? "，原圖平均偏大、畫面較複雜" : ""}，
+            依裝置速度約 {estLowSec}–{estHighSec} 秒（桌面模擬的量級，手機可能更久）。
+            產生中可隨時按「取消匯出」停止，已產生的部分會捨棄。
+            {highFrameStickers.length > 0 &&
+              `第 ${highFrameStickers.map((s) => s.slot).join("、")} 格格數偏高（≥16 格），單檔容易超過 1MB，產生後會逐檔標示。`}
+          </p>
+        )}
+        {lastRun && (
+          <p className="mt-2 text-sm font-bold text-[var(--dim)]" role="status">
+            上次{lastRun.label}實際耗時 {lastRun.seconds.toFixed(1)} 秒（這台裝置的真實數字）
           </p>
         )}
         <div className="mt-3 flex flex-wrap gap-2">

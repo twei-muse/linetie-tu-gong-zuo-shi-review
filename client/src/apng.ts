@@ -448,11 +448,11 @@ export function downloadBlob(blob: Blob, filename: string) {
  * W-LT7-03: a JPEG is read once, whole, and its segments are scanned
  * in memory — at most two reads total (header sniff + whole file),
  * never a slice read per segment, so a crafted file with thousands of
- * segments cannot force thousands of async slice reads. Uploads are
- * capped at 12MB before this runs; the whole-file read is bounded at
- * 16MiB, beyond which only the first 256KiB is scanned (a SOF beyond
- * that in an oversized file is missed and the decode-size check still
- * applies). Large-EXIF legal files are unaffected: EXIF segments are
+ * segments cannot force thousands of async slice reads. W-LT8-02:
+ * the whole-file read bound is exactly the 12MB upload cap
+ * (MAX_UPLOAD_BYTES, shared with the upload path); a larger file is
+ * refused before any read, so no path ever reads more than the cap.
+ * Large-EXIF legal files are unaffected: EXIF segments are
  * skipped by offset in memory. Padding 0xFF bytes and standalone
  * markers (TEM/RSTn/SOI) are handled; the walk is capped at 4096
  * segments as a sanity bound (W-LT6-03). */
@@ -464,7 +464,9 @@ export interface HeaderDimensions {
 }
 
 const HEADER_SNIFF_BYTES = 262144;
-const HEADER_WHOLE_FILE_MAX = 16 * 1024 * 1024;
+/** Single source of truth for the upload size cap (12MB); the header
+ * scan's whole-file read is bounded by the same value (W-LT8-02). */
+export const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
 
 function scanJpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
   let offset = 2;
@@ -497,6 +499,9 @@ function scanJpegDimensions(bytes: Uint8Array): { width: number; height: number 
 }
 
 export async function headerDimensions(file: Blob): Promise<HeaderDimensions | null> {
+  // Over-cap files are rejected by the upload path before this runs;
+  // refuse here too, before reading anything, as defense in depth.
+  if (file.size > MAX_UPLOAD_BYTES) return null;
   const buf = new Uint8Array(
     await file.slice(0, Math.min(file.size, HEADER_SNIFF_BYTES)).arrayBuffer(),
   );
@@ -514,11 +519,7 @@ export async function headerDimensions(file: Blob): Promise<HeaderDimensions | n
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
     // One whole-file read (bounded) instead of per-segment slices.
     const bytes =
-      file.size <= buf.length
-        ? buf
-        : file.size <= HEADER_WHOLE_FILE_MAX
-          ? new Uint8Array(await file.arrayBuffer())
-          : buf;
+      file.size <= buf.length ? buf : new Uint8Array(await file.arrayBuffer());
     const dims = scanJpegDimensions(bytes);
     return dims ? { ...dims, format: "jpeg" } : null;
   }
