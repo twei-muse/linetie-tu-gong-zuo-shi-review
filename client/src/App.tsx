@@ -14,6 +14,7 @@ import {
   formatBytes,
   headerDimensions,
   MAX_UPLOAD_BYTES,
+  parseCalibratedMsPerFrame,
   type AnimType,
 } from "./apng";
 
@@ -1178,13 +1179,19 @@ function ExportTab({
   // in the UI so a real-device smoke test can record the true number
   // instead of relying on the desktop simulation in the README.
   const [lastRun, setLastRun] = useState<{ label: string; seconds: number } | null>(null);
-  // W-LT9-01: per-device calibration from the last completed generate
-  // run (ms per encoded frame), persisted so the next estimate uses
-  // this device's real speed instead of the desktop simulation.
-  const [calibratedMsPerFrame, setCalibratedMsPerFrame] = useState<number | null>(() => {
-    const saved = Number(localStorage.getItem("sticker-export-ms-per-frame"));
-    return Number.isFinite(saved) && saved >= 1 && saved <= 1000 ? saved : null;
-  });
+  // W-LT9-01/W-LT10-01: per-device calibration from completed generate
+  // runs (ms per encoded frame), kept separately for flat vs complex
+  // sources (by average source size) because one blended number
+  // mispredicts the other class. Persisted in localStorage; values
+  // outside a plausible range are ignored on read (W-LT10-02).
+  const [calibration, setCalibration] = useState<{ flat: number | null; complex: number | null }>(
+    () => ({
+      flat: parseCalibratedMsPerFrame(localStorage.getItem("sticker-export-ms-per-frame-flat")),
+      complex: parseCalibratedMsPerFrame(
+        localStorage.getItem("sticker-export-ms-per-frame-complex"),
+      ),
+    }),
+  );
   const [progress, setProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   // Generated blobs are cached until the ZIP download finishes (or the
@@ -1232,11 +1239,14 @@ function ExportTab({
     ? sizedStickers.reduce((sum, s) => sum + (s.imageSize ?? 0), 0) / sizedStickers.length
     : 0;
   const complexSources = avgSourceBytes > 512 * 1024;
+  const calibratedMsPerFrame = complexSources ? calibration.complex : calibration.flat;
+  // Calibrated band is widened (x0.6-x1.8) to absorb within-class
+  // variance the average-size proxy cannot see (W-LT10-01).
   const estLowSec = calibratedMsPerFrame
-    ? Math.max(1, Math.round((totalFrames * calibratedMsPerFrame * 0.7) / 1000))
+    ? Math.max(1, Math.round((totalFrames * calibratedMsPerFrame * 0.6) / 1000))
     : Math.max(1, Math.round((totalFrames * (complexSources ? 45 : 20)) / 1000));
   const estHighSec = calibratedMsPerFrame
-    ? Math.max(estLowSec + 1, Math.round((totalFrames * calibratedMsPerFrame * 1.5) / 1000))
+    ? Math.max(estLowSec + 1, Math.round((totalFrames * calibratedMsPerFrame * 1.8) / 1000))
     : Math.max(estLowSec + 1, Math.round((totalFrames * (complexSources ? 135 : 90)) / 1000));
   const highFrameStickers = stickers.filter((s) => s.frames >= 16);
   const zipSize = (entries ?? []).reduce((sum, e) => sum + e.size, 0);
@@ -1315,9 +1325,10 @@ function ExportTab({
       setLastRun({ label: "產生匯出清單", seconds });
       if (totalFrames > 0) {
         const msPerFrame = (seconds * 1000) / totalFrames;
-        if (msPerFrame >= 1 && msPerFrame <= 1000) {
-          setCalibratedMsPerFrame(msPerFrame);
-          localStorage.setItem("sticker-export-ms-per-frame", String(msPerFrame));
+        if (parseCalibratedMsPerFrame(String(msPerFrame)) !== null) {
+          const bucket = complexSources ? "complex" : "flat";
+          setCalibration((prev) => ({ ...prev, [bucket]: msPerFrame }));
+          localStorage.setItem(`sticker-export-ms-per-frame-${bucket}`, String(msPerFrame));
         }
       }
       const over = out.filter((e) => e.size > ONE_MB);
@@ -1335,7 +1346,7 @@ function ExportTab({
       if (e instanceof DOMException && e.name === "AbortError") {
         const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
         notify(
-          `匯出已取消：已產生 ${done}/${total} 檔（${framesDone} 格畫面，耗時 ${elapsed} 秒）已捨棄，清單未更新；「上次耗時」維持前一次完成的紀錄`,
+          `匯出已取消（數字為取消前已完成的部分，極快取消可能為 0）：已產生 ${done}/${total} 檔（${framesDone} 格畫面，耗時 ${elapsed} 秒）已捨棄，清單未更新；「上次耗時」維持前一次完成的紀錄`,
         );
       } else {
         notify(e instanceof Error ? e.message : "匯出產生失敗");
@@ -1426,7 +1437,7 @@ function ExportTab({
     } catch (e) {
       notify(
         e instanceof DOMException && e.name === "AbortError"
-          ? `打包已取消：已打包 ${doneCount}/${entries.length} 檔，快取保留可直接重試；「上次耗時」維持前一次完成的紀錄`
+          ? `打包已取消（數字為取消前已完成的部分，極快取消可能為 0）：已打包 ${doneCount}/${entries.length} 檔，快取保留可直接重試；「上次耗時」維持前一次完成的紀錄`
           : e instanceof Error
             ? e.message
             : "打包失敗",
@@ -1533,7 +1544,7 @@ function ExportTab({
             預估：共 {totalFrames} 格畫面要編碼{complexSources ? "，原圖平均偏大、畫面較複雜" : ""}，
             約 {estLowSec}–{estHighSec} 秒
             {calibratedMsPerFrame
-              ? "（已依這台裝置上次實際耗時校準）"
+              ? `（已依這台裝置${complexSources ? "複雜圖" : "平塗圖"}上次實際耗時校準）`
               : "（首次以桌面模擬加保守係數估計，真機可能更久；完成一次後會以實際耗時校準下次預估）"}
             。複雜度以原圖平均大小粗估、可能低估，預估僅供參考。
             產生中可隨時按「取消匯出」停止，已產生的部分會捨棄。

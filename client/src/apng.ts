@@ -550,6 +550,23 @@ export async function headerDimensions(file: Blob): Promise<HeaderDimensions | n
   return null;
 }
 
+/** W-LT10-02: a stored export calibration (ms per encoded frame) is
+ * only trusted inside a physically plausible range; tampered or
+ * corrupt localStorage values (near-zero, huge, non-numeric) are
+ * ignored so the estimate falls back to the conservative first-run
+ * band instead of producing a distorted prediction. */
+export const CALIBRATION_MIN_MS_PER_FRAME = 5;
+export const CALIBRATION_MAX_MS_PER_FRAME = 500;
+export function parseCalibratedMsPerFrame(raw: string | null): number | null {
+  if (raw === null || raw.trim() === "") return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return null;
+  if (value < CALIBRATION_MIN_MS_PER_FRAME || value > CALIBRATION_MAX_MS_PER_FRAME) {
+    return null;
+  }
+  return value;
+}
+
 export function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(0)} KB`;
