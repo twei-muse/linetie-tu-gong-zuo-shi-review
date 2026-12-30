@@ -93,6 +93,12 @@ const projectShape = z.object({
   updatedAt: z.string(),
 });
 
+const projectDetailShape = projectShape.extend({
+  referenceUrl: z.string().nullable(),
+  referenceName: z.string().nullable(),
+  referenceDescription: z.string(),
+});
+
 const stickerShape = z.object({
   id: z.number(),
   projectId: z.number(),
@@ -118,7 +124,13 @@ const stickerShape = z.object({
 type ProjectRow = typeof schema.projects.$inferSelect;
 type StickerRow = typeof schema.stickers.$inferSelect;
 
-function projectOut(row: ProjectRow): z.infer<typeof projectShape> {
+function projectOut(
+  row: Pick<
+    ProjectRow,
+    | "id" | "title" | "character" | "style" | "stickerCount" | "status"
+    | "mainSlot" | "tabSlot" | "submission" | "createdAt" | "updatedAt"
+  >,
+): z.infer<typeof projectShape> {
   return {
     id: row.id,
     title: row.title,
@@ -131,6 +143,18 @@ function projectOut(row: ProjectRow): z.infer<typeof projectShape> {
     submission: parseSubmission(row.submission),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+async function projectDetailOut(
+  ctx: Ctx,
+  row: ProjectRow,
+): Promise<z.infer<typeof projectDetailShape>> {
+  return {
+    ...projectOut(row),
+    referenceUrl: row.referenceBlobKey ? await ctx.blobs.getUrl(row.referenceBlobKey) : null,
+    referenceName: row.referenceName,
+    referenceDescription: row.referenceDescription,
   };
 }
 
@@ -202,6 +226,11 @@ async function sweepProjectBlobs(ctx: Ctx, projectId: number) {
     .from(schema.stickers)
     .where(eq(schema.stickers.projectId, projectId));
   const referenced = new Set(remaining.map((r) => r.key).filter(Boolean));
+  const [projectRow] = await db
+    .select({ key: schema.projects.referenceBlobKey })
+    .from(schema.projects)
+    .where(eq(schema.projects.id, projectId));
+  if (projectRow?.key) referenced.add(projectRow.key);
   // W-LT3-01: list/insert failures are surfaced, never swallowed, so an
   // untracked orphan cannot hide behind a successful-looking delete.
   let listed;
@@ -247,7 +276,13 @@ async function processPendingBlobDeletes(ctx: Ctx): Promise<number> {
       .select({ id: schema.stickers.id })
       .from(schema.stickers)
       .where(eq(schema.stickers.imageBlobKey, row.blobKey));
-    if (ref) {
+    const [refProject] = ref
+      ? [undefined]
+      : await db
+          .select({ id: schema.projects.id })
+          .from(schema.projects)
+          .where(eq(schema.projects.referenceBlobKey, row.blobKey));
+    if (ref || refProject) {
       await db.delete(schema.pendingBlobDeletes).where(eq(schema.pendingBlobDeletes.id, row.id));
       continue;
     }
@@ -265,7 +300,13 @@ async function processPendingBlobDeletes(ctx: Ctx): Promise<number> {
       .select({ id: schema.stickers.id })
       .from(schema.stickers)
       .where(eq(schema.stickers.imageBlobKey, row.blobKey));
-    if (refAgain) {
+    const [refProjectAgain] = refAgain
+      ? [undefined]
+      : await db
+          .select({ id: schema.projects.id })
+          .from(schema.projects)
+          .where(eq(schema.projects.referenceBlobKey, row.blobKey));
+    if (refAgain || refProjectAgain) {
       await db.delete(schema.pendingBlobDeletes).where(eq(schema.pendingBlobDeletes.id, row.id));
       continue;
     }
@@ -617,6 +658,91 @@ async function validateImageStructure(
 
 const MAX_IMAGE_PIXELS = 25_000_000;
 
+interface UploadedImageArgs {
+  dataBase64: string;
+  mimeType: ImageMime;
+  width: number;
+  height: number;
+}
+
+/** Shared upload validation (sticker images and the project reference
+ * photo): strict base64, magic bytes match the declared type, real
+ * dimensions match the claimed ones (EXIF-rotated JPEG swap allowed,
+ * W-LT6-01), pixel/size caps, structural validation. */
+async function validateUploadedImage(
+  args: UploadedImageArgs,
+): Promise<{ bytes: Uint8Array; sniffed: ImageMime; dims: { width: number; height: number } }> {
+  if (args.width * args.height > MAX_IMAGE_PIXELS) {
+    throw new Error("圖片像素太大（上限 2500 萬像素），請縮小後再上傳");
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(args.dataBase64.replace(/\s/g, ""))) {
+    throw new Error("圖片資料格式錯誤（不是有效的 base64），請重新上傳");
+  }
+  let binary: string;
+  try {
+    binary = atob(args.dataBase64);
+  } catch {
+    throw new Error("圖片資料格式錯誤（base64 解碼失敗），請重新上傳");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  if (bytes.length > 12 * 1024 * 1024) throw new Error("圖片檔案太大，請壓縮後再上傳（上限 12MB）");
+  const sniffed = sniffMime(bytes);
+  if (!sniffed) throw new Error("檔案內容不是 PNG、JPG 或 WebP 圖片，請換一張圖");
+  if (sniffed !== args.mimeType) {
+    throw new Error("圖片實際格式與宣告不符，請重新上傳原圖");
+  }
+  const dims = actualDimensions(bytes, sniffed);
+  if (!dims || dims.width <= 0 || dims.height <= 0) {
+    throw new Error("無法讀取圖片尺寸，檔案可能已損壞，請換一張圖");
+  }
+  const exactDims = dims.width === args.width && dims.height === args.height;
+  const swappedDims =
+    sniffed === "image/jpeg" && dims.width === args.height && dims.height === args.width;
+  if (!exactDims && !swappedDims) {
+    throw new Error(`圖片實際尺寸 ${dims.width}×${dims.height} 與上傳資訊不符，請重新上傳`);
+  }
+  if (dims.width * dims.height > MAX_IMAGE_PIXELS) {
+    throw new Error("圖片像素太大（上限 2500 萬像素），請縮小後再上傳");
+  }
+  await validateImageStructure(bytes, sniffed, dims);
+  return { bytes, sniffed, dims };
+}
+
+/** Prompt for one auto-generated sticker. The platform image generator
+ * takes a text prompt only (no reference-image input), so the reference
+ * photo is first turned into a detailed character description by vision
+ * inference and that description anchors every slot. */
+function buildGenerationPrompt(
+  project: ProjectRow,
+  sticker: StickerRow,
+): string {
+  const character =
+    project.referenceDescription.trim() ||
+    project.character.trim() ||
+    "a cute original mascot character";
+  const style = project.style.trim() || "粗黑框線、平塗上色、表情誇張可愛";
+  const phrase = sticker.phrase.trim();
+  const expression = sticker.expression.trim() || "配合台詞的自然表情與動作";
+  return [
+    "Draw one LINE animated-sticker style illustration (single static image).",
+    `Character (keep exactly this appearance in every sticker): ${character}`,
+    project.character.trim() && project.referenceDescription.trim()
+      ? `Additional character notes: ${project.character.trim()}`
+      : "",
+    `Art style: ${style}. Thick clean outlines, flat colors, cute exaggerated expression, chibi proportions.`,
+    `Pose and expression for this sticker: ${expression}.`,
+    phrase
+      ? `Include the Traditional Chinese text 「${phrase}」 as bold, clear, correctly written sticker lettering integrated into the image, large and easy to read. Every character must be exactly 「${phrase}」 with no extra text.`
+      : "No text in the image.",
+    "Composition: character centered, full body or upper body, generous margin around the character for animation movement, landscape composition.",
+    "Background: fully transparent background if possible; otherwise a plain solid white background with nothing else in it.",
+    "No watermark, no signature, no border frame, no extra characters, no extra text.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export const Actions = {
   listProjects: defineAction({
     description: "Lists sticker projects newest-updated first with image and checklist progress.",
@@ -700,7 +826,7 @@ export const Actions = {
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({
       canWrite: z.boolean(),
-      project: projectShape.nullable(),
+      project: projectDetailShape.nullable(),
       stickers: z.array(stickerShape),
     }),
     async handler(ctx, args) {
@@ -714,7 +840,7 @@ export const Actions = {
         .orderBy(asc(schema.stickers.slot));
       return {
         canWrite: canWrite(ctx),
-        project: projectOut(row),
+        project: await projectDetailOut(ctx, row),
         stickers: await Promise.all(rows.map((r) => stickerOut(ctx, r))),
       };
     },
@@ -1027,47 +1153,7 @@ export const Actions = {
         .from(schema.stickers)
         .where(eq(schema.stickers.id, args.stickerId));
       if (!row) throw new Error("找不到貼圖格，可能已被刪除");
-      if (args.width * args.height > MAX_IMAGE_PIXELS) {
-        throw new Error("圖片像素太大（上限 2500 萬像素），請縮小後再上傳");
-      }
-      // LT-05: strict base64, magic bytes must match the declared type,
-      // and the real dimensions in the file must match the claimed ones.
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(args.dataBase64.replace(/\s/g, ""))) {
-        throw new Error("圖片資料格式錯誤（不是有效的 base64），請重新上傳");
-      }
-      let binary: string;
-      try {
-        binary = atob(args.dataBase64);
-      } catch {
-        throw new Error("圖片資料格式錯誤（base64 解碼失敗），請重新上傳");
-      }
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      if (bytes.length > 12 * 1024 * 1024) throw new Error("圖片檔案太大，請壓縮後再上傳（上限 12MB）");
-      const sniffed = sniffMime(bytes);
-      if (!sniffed) throw new Error("檔案內容不是 PNG、JPG 或 WebP 圖片，請換一張圖");
-      if (sniffed !== args.mimeType) {
-        throw new Error("圖片實際格式與宣告不符，請重新上傳原圖");
-      }
-      const dims = actualDimensions(bytes, sniffed);
-      if (!dims || dims.width <= 0 || dims.height <= 0) {
-        throw new Error("無法讀取圖片尺寸，檔案可能已損壞，請換一張圖");
-      }
-      // W-LT6-01: an EXIF-rotated JPEG decodes (client createImageBitmap
-      // and <img>) with width/height swapped relative to the SOF frame
-      // size. Accept the swap for JPEG exactly as the client does, and
-      // store the oriented display dimensions so the UI, preview and
-      // export all agree on the same size.
-      const exactDims = dims.width === args.width && dims.height === args.height;
-      const swappedDims =
-        sniffed === "image/jpeg" && dims.width === args.height && dims.height === args.width;
-      if (!exactDims && !swappedDims) {
-        throw new Error(`圖片實際尺寸 ${dims.width}×${dims.height} 與上傳資訊不符，請重新上傳`);
-      }
-      if (dims.width * dims.height > MAX_IMAGE_PIXELS) {
-        throw new Error("圖片像素太大（上限 2500 萬像素），請縮小後再上傳");
-      }
-      await validateImageStructure(bytes, sniffed, dims);
+      const { bytes, sniffed } = await validateUploadedImage(args);
       const ext = sniffed === "image/png" ? "png" : sniffed === "image/webp" ? "webp" : "jpg";
       // LT-12: random key, not just Date.now().
       const key = `stickers/${row.projectId}/${row.slot}-${crypto.randomUUID()}.${ext}`;
@@ -1189,6 +1275,243 @@ export const Actions = {
       await deleteBlobTracked(ctx, oldKey);
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  uploadReference: defineAction({
+    description:
+      "Stores a project reference photo and, when an analysis JPEG is supplied, describes the character in it for auto-generation.",
+    request: z.object({
+      projectId: z.number().int().positive(),
+      dataBase64: z.string().min(1).max(16_000_000),
+      mimeType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+      name: z.string().max(200),
+      width: z.number().int().positive().max(10000),
+      height: z.number().int().positive().max(10000),
+      // Downscaled JPEG copy for vision analysis (inference takes
+      // JPEG/PNG only); optional, analysis failure is non-fatal.
+      analysisDataBase64: z.string().max(4_000_000).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      analyzed: z.boolean(),
+      description: z.string(),
+    }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx);
+      await processPendingBlobDeletes(ctx);
+      const db = ctx.db<typeof schema>();
+      const [project] = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.projectId));
+      if (!project) throw new Error("找不到專案，請重新整理後再試");
+      const { bytes, sniffed } = await validateUploadedImage(args);
+      // Vision-describe the character so generation can anchor on it.
+      // The platform image generator has no reference-image input, so
+      // this description is the bridge from photo to generated stickers.
+      let description = project.referenceDescription;
+      let analyzed = false;
+      if (args.analysisDataBase64) {
+        try {
+          const result = await ctx.inference.complete(
+            [
+              "Describe the main character/subject in this reference photo in Traditional Chinese, for use as a consistent character specification when generating a set of cute stickers.",
+              "Cover: what it is (species/type), body shape and proportions, fur/skin/hair colors and patterns with locations, face features (eyes, nose, ears, markings), distinctive accessories or clothing, and overall vibe.",
+              "Be concrete and visual (colors, positions, shapes). Do not guess identity or name. 120-250 characters, one paragraph, no bullet list.",
+            ].join("\n"),
+            {
+              schema: z.object({ description: z.string().min(10).max(800) }),
+              images: [{ dataBase64: args.analysisDataBase64, mimeType: "image/jpeg" }],
+              timeout_secs: 60,
+            },
+          );
+          description = result.description.trim();
+          analyzed = description.length > 0;
+        } catch {
+          analyzed = false;
+        }
+      }
+      const ext = sniffed === "image/png" ? "png" : sniffed === "image/webp" ? "webp" : "jpg";
+      const key = `stickers/${project.id}/reference-${crypto.randomUUID()}.${ext}`;
+      await ctx.blobs.put(key, bytes, { contentType: sniffed });
+      try {
+        const [updated] = await db
+          .update(schema.projects)
+          .set({
+            referenceBlobKey: key,
+            referenceName: args.name,
+            referenceMime: sniffed,
+            referenceWidth: args.width,
+            referenceHeight: args.height,
+            referenceSize: bytes.length,
+            referenceDescription: description,
+            updatedAt: nextTimestamp(project.updatedAt),
+          })
+          .where(
+            and(
+              eq(schema.projects.id, args.projectId),
+              project.referenceBlobKey
+                ? eq(schema.projects.referenceBlobKey, project.referenceBlobKey)
+                : isNull(schema.projects.referenceBlobKey),
+            ),
+          )
+          .returning();
+        if (!updated) {
+          await deleteBlobTracked(ctx, key);
+          throw new Error("參考照片剛被其他人更換，請重新整理後再上傳");
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("剛被其他人更換")) throw error;
+        await deleteBlobTracked(ctx, key);
+        throw error;
+      }
+      if (project.referenceBlobKey) await deleteBlobTracked(ctx, project.referenceBlobKey);
+      ctx.invalidateQueries();
+      return { ok: true, analyzed, description };
+    },
+  }),
+
+  removeReference: defineAction({
+    description: "Removes the project reference photo (the character description is kept).",
+    request: z.object({ projectId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx);
+      await processPendingBlobDeletes(ctx);
+      const db = ctx.db<typeof schema>();
+      const [project] = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.projectId));
+      if (!project) throw new Error("找不到專案，請重新整理後再試");
+      if (!project.referenceBlobKey) return { ok: true };
+      const oldKey = project.referenceBlobKey;
+      const [updated] = await db
+        .update(schema.projects)
+        .set({
+          referenceBlobKey: null,
+          referenceName: null,
+          referenceMime: null,
+          referenceWidth: null,
+          referenceHeight: null,
+          referenceSize: null,
+          updatedAt: nextTimestamp(project.updatedAt),
+        })
+        .where(
+          and(
+            eq(schema.projects.id, args.projectId),
+            eq(schema.projects.referenceBlobKey, oldKey),
+          ),
+        )
+        .returning();
+      if (!updated) throw new Error("參考照片剛被其他人更換，請重新整理後再操作");
+      await deleteBlobTracked(ctx, oldKey);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  updateReferenceDescription: defineAction({
+    description: "Saves the editable character description used for auto-generation.",
+    request: z.object({
+      projectId: z.number().int().positive(),
+      description: z.string().max(800),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx);
+      const db = ctx.db<typeof schema>();
+      const [project] = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, args.projectId));
+      if (!project) throw new Error("找不到專案，請重新整理後再試");
+      await db
+        .update(schema.projects)
+        .set({
+          referenceDescription: args.description,
+          updatedAt: nextTimestamp(project.updatedAt),
+        })
+        .where(eq(schema.projects.id, args.projectId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  generateStickerImage: defineAction({
+    description:
+      "Auto-generates one sticker image from the reference-photo character description, project style and the slot phrase, and fills it into the slot.",
+    request: z.object({ stickerId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), size: z.number() }),
+    async handler(ctx, args) {
+      assertCanWrite(ctx);
+      await processPendingBlobDeletes(ctx);
+      const db = ctx.db<typeof schema>();
+      const [sticker] = await db
+        .select()
+        .from(schema.stickers)
+        .where(eq(schema.stickers.id, args.stickerId));
+      if (!sticker) throw new Error("找不到貼圖格，可能已被刪除");
+      const [project] = await db
+        .select()
+        .from(schema.projects)
+        .where(eq(schema.projects.id, sticker.projectId));
+      if (!project) throw new Error("找不到專案，請重新整理後再試");
+      if (!project.referenceDescription.trim() && !project.character.trim()) {
+        throw new Error("請先上傳參考照片（會自動分析角色特徵），或在專案設定填角色設定");
+      }
+      let generated;
+      try {
+        generated = await ctx.tool.generate_media(buildGenerationPrompt(project, sticker), {
+          orientation: "landscape",
+        });
+      } catch (error) {
+        throw new Error(
+          `第 ${sticker.slot} 格生成失敗：${error instanceof Error ? error.message : "圖片生成服務暫時無法使用"}，請稍後重試這一格`,
+        );
+      }
+      const checks = parseChecks(sticker.checks);
+      const [updated] = await db.batch([
+        db
+          .update(schema.stickers)
+          .set({
+            imageBlobKey: generated.blobKey,
+            imageName: `AI生成-第${sticker.slot}格.png`,
+            imageMime: generated.contentType,
+            imageWidth: null,
+            imageHeight: null,
+            imageSize: generated.bytes,
+            checks: JSON.stringify({ ...checks, drawn: true, textChecked: false }),
+            updatedAt: nextTimestamp(sticker.updatedAt),
+          })
+          .where(
+            and(
+              eq(schema.stickers.id, args.stickerId),
+              sticker.imageBlobKey
+                ? eq(schema.stickers.imageBlobKey, sticker.imageBlobKey)
+                : isNull(schema.stickers.imageBlobKey),
+            ),
+          )
+          .returning(),
+        db
+          .update(schema.projects)
+          .set({ updatedAt: new Date() })
+          .where(
+            and(
+              eq(schema.projects.id, sticker.projectId),
+              sql`exists (select 1 from stickers where id = ${args.stickerId} and image_blob_key = ${generated.blobKey})`,
+            ),
+          )
+          .returning(),
+      ]);
+      if (!updated[0]) {
+        await deleteBlobTracked(ctx, generated.blobKey);
+        throw new Error("這一格的圖片剛被其他人更換，生成結果已捨棄，請重新整理後再生成");
+      }
+      if (sticker.imageBlobKey) await deleteBlobTracked(ctx, sticker.imageBlobKey);
+      ctx.invalidateQueries();
+      return { ok: true, size: generated.bytes };
     },
   }),
 } satisfies ActionsModule;

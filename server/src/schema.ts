@@ -13,6 +13,13 @@ export const projects = sqliteTable("projects", {
     .default("planning"),
   mainSlot: integer("main_slot"),
   tabSlot: integer("tab_slot"),
+  referenceBlobKey: text("reference_blob_key"),
+  referenceName: text("reference_name"),
+  referenceMime: text("reference_mime"),
+  referenceWidth: integer("reference_width"),
+  referenceHeight: integer("reference_height"),
+  referenceSize: integer("reference_size"),
+  referenceDescription: text("reference_description").notNull().default(""),
   submission: text("submission").notNull().default("{}"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()

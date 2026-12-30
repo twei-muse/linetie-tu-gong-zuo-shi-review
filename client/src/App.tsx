@@ -425,12 +425,22 @@ export function App() {
 
               <div className="mt-4">
                 {tab === "stickers" && (
-                  <StickerGrid
+                  <>
+                    <ReferencePanel
+                      key={project.id}
+                      canWrite={canWrite}
+                      project={project}
+                      stickers={stickers}
+                      notify={setToast}
+                      invalidate={invalidate}
+                    />
+                    <StickerGrid
                     stickers={stickers}
                     previewBg={previewBg}
-                    onEdit={setEditingSlot}
-                    onDropFiles={handleFiles}
-                  />
+                      onEdit={setEditingSlot}
+                      onDropFiles={handleFiles}
+                    />
+                  </>
                 )}
                 {tab === "prompts" && (
                   <PromptTab project={project} stickers={stickers} notify={setToast} />
@@ -629,6 +639,368 @@ function ProjectRail({
         ))}
       </ul>
     </div>
+  );
+}
+
+/** Downscaled JPEG copy of the reference photo for vision analysis
+ * (inference accepts JPEG/PNG only, and smaller is faster). */
+async function fileToAnalysisJpeg(file: File): Promise<string | undefined> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return undefined;
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.85),
+    );
+    if (!blob) return undefined;
+    const { dataBase64 } = await fileToBase64(
+      new File([blob], "reference-analysis.jpg", { type: "image/jpeg" }),
+    );
+    return dataBase64;
+  } catch {
+    return undefined;
+  }
+}
+
+function ReferencePanel({
+  canWrite,
+  project,
+  stickers,
+  notify,
+  invalidate,
+}: {
+  canWrite: boolean;
+  project: ProjectDetail;
+  stickers: Sticker[];
+  notify: (msg: string) => void;
+  invalidate: () => void;
+}) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+  const [description, setDescription] = useState(project.referenceDescription);
+  const [descriptionDirty, setDescriptionDirty] = useState(false);
+  const [mode, setMode] = useState<"skip" | "overwrite">("skip");
+  const [generating, setGenerating] = useState<{ done: number; total: number; slot: number } | null>(
+    null,
+  );
+  const [failures, setFailures] = useState<{ stickerId: number; slot: number; message: string }[]>(
+    [],
+  );
+  const cancelRef = useRef(false);
+
+  useEffect(() => {
+    if (!descriptionDirty) setDescription(project.referenceDescription);
+  }, [project.referenceDescription, descriptionDirty]);
+
+  const handleReferenceFile = async (file: File) => {
+    if (!canWrite) {
+      notify("唯讀權限不能上傳參考照片");
+      return;
+    }
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+      notify("只接受 PNG、JPG 或 WebP 圖片");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      notify("圖片超過 12MB，請先壓縮");
+      return;
+    }
+    setUploading(true);
+    try {
+      const { dataBase64, width, height } = await fileToUpload(file);
+      const analysisDataBase64 = await fileToAnalysisJpeg(file);
+      const result = await api.uploadReference({
+        projectId: project.id,
+        dataBase64,
+        mimeType: file.type as "image/png" | "image/jpeg" | "image/webp",
+        name: file.name || "參考照片.png",
+        width,
+        height,
+        analysisDataBase64,
+      });
+      setDescriptionDirty(false);
+      invalidate();
+      notify(
+        result.analyzed
+          ? "參考照片已上傳，角色特徵分析完成，可以自動生成了"
+          : "參考照片已上傳，但角色分析失敗，請在下方手動填角色描述後再生成",
+      );
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "參考照片上傳失敗");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const generateOne = async (sticker: Sticker) => {
+    await api.generateStickerImage({ stickerId: sticker.id });
+    invalidate();
+  };
+
+  const generateAll = async () => {
+    const targets = stickers.filter((s) => mode === "overwrite" || !s.imageUrl);
+    if (targets.length === 0) {
+      notify("全部格子都有圖片了；要重生請選「覆蓋全部」或到單格重新生成");
+      return;
+    }
+    cancelRef.current = false;
+    setFailures([]);
+    const failed: { stickerId: number; slot: number; message: string }[] = [];
+    let done = 0;
+    for (const sticker of targets) {
+      if (cancelRef.current) break;
+      setGenerating({ done, total: targets.length, slot: sticker.slot });
+      try {
+        await generateOne(sticker);
+      } catch (error) {
+        failed.push({
+          stickerId: sticker.id,
+          slot: sticker.slot,
+          message: error instanceof Error ? error.message : "生成失敗",
+        });
+        setFailures([...failed]);
+      }
+      done += 1;
+      setGenerating({ done, total: targets.length, slot: sticker.slot });
+    }
+    setGenerating(null);
+    const succeeded = done - failed.length;
+    notify(
+      cancelRef.current
+        ? `自動生成已取消：完成 ${succeeded} 格${failed.length ? `、失敗 ${failed.length} 格（下方可重試）` : ""}，進行中的那格若已完成會保留`
+        : failed.length
+          ? `自動生成完成 ${succeeded} 格，失敗 ${failed.length} 格（下方可逐格重試）`
+          : `自動生成完成 ${succeeded} 格，記得逐格檢查文字正確再匯出`,
+    );
+  };
+
+  const retryFailure = async (failure: { stickerId: number; slot: number }) => {
+    const sticker = stickers.find((s) => s.id === failure.stickerId);
+    if (!sticker) return;
+    setGenerating({ done: 0, total: 1, slot: sticker.slot });
+    try {
+      await generateOne(sticker);
+      setFailures((prev) => prev.filter((f) => f.stickerId !== failure.stickerId));
+      notify(`第 ${sticker.slot} 格重新生成完成`);
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "重新生成失敗");
+    } finally {
+      setGenerating(null);
+    }
+  };
+
+  const canGenerate =
+    canWrite && (project.referenceDescription.trim() !== "" || project.character.trim() !== "");
+
+  return (
+    <section
+      aria-label="參考照片與自動生成"
+      className="mb-4 rounded-3xl bg-[var(--surface)] p-4 shadow-sm"
+      onDragOver={(e: DragEvent) => e.preventDefault()}
+      onDrop={(e: DragEvent) => {
+        e.preventDefault();
+        const file = Array.from(e.dataTransfer.files).find((f) => f.type.startsWith("image/"));
+        if (file) void handleReferenceFile(file);
+      }}
+      onPaste={(e) => {
+        const file = Array.from(e.clipboardData.files).find((f) =>
+          f.type.startsWith("image/"),
+        );
+        if (file) {
+          e.preventDefault();
+          void handleReferenceFile(file);
+        }
+      }}
+    >
+      <h2 className="font-black">參考照片 → 自動生成貼圖</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        上傳角色參考照片，系統會分析角色特徵，再依每格台詞逐格生圖填回。
+        生圖以特徵描述為準、不是原圖直接複製，長相盡量接近但不保證與照片完全一致；
+        文字可能有錯字、背景可能非透明，生成後請逐格檢查，不滿意的單格重新生成。
+      </p>
+      <div className="mt-3 flex flex-wrap items-start gap-4">
+        <div className="w-36 shrink-0">
+          {project.referenceUrl ? (
+            <img
+              src={project.referenceUrl}
+              alt={`參考照片：${project.referenceName ?? ""}`}
+              className="aspect-square w-full rounded-2xl object-cover"
+            />
+          ) : (
+            <div className="flex aspect-square w-full items-center justify-center rounded-2xl border-2 border-dashed border-[var(--border)] px-2 text-center text-sm font-bold text-[var(--dim)]">
+              尚未上傳參考照片（可拖放或貼上）
+            </div>
+          )}
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="sr-only"
+            aria-label="上傳參考照片"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void handleReferenceFile(file);
+              e.target.value = "";
+            }}
+          />
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              disabled={uploading || !canWrite || generating !== null}
+              className="rounded-xl bg-[var(--accent)] px-3 py-1.5 text-sm font-black text-[var(--on-accent)] disabled:opacity-50"
+            >
+              {uploading ? "上傳分析中…" : project.referenceUrl ? "換一張參考照片" : "上傳參考照片"}
+            </button>
+            {project.referenceUrl && (
+              <button
+                type="button"
+                disabled={!canWrite || generating !== null}
+                onClick={() => {
+                  void api
+                    .removeReference({ projectId: project.id })
+                    .then(() => {
+                      invalidate();
+                      notify("參考照片已移除（角色描述保留）");
+                    })
+                    .catch((error: unknown) =>
+                      notify(error instanceof Error ? error.message : "移除失敗"),
+                    );
+                }}
+                className="rounded-xl bg-[var(--surface-alt)] px-3 py-1.5 text-sm font-black text-[var(--coral)] disabled:opacity-50"
+              >
+                移除
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="min-w-0 flex-1">
+          <label className={labelClass} htmlFor="reference-description">
+            角色特徵描述（自動分析，可修改）
+          </label>
+          <textarea
+            {...FIELDS.updateReferenceDescription.description}
+            id="reference-description"
+            className={inputClass}
+            rows={3}
+            value={description}
+            disabled={!canWrite}
+            placeholder="上傳參考照片後會自動填入；也可以手動描述角色外觀、配色與特徵"
+            onChange={(e) => {
+              setDescription(e.target.value);
+              setDescriptionDirty(true);
+            }}
+          />
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!canWrite || !descriptionDirty}
+              onClick={() => {
+                void api
+                  .updateReferenceDescription({ projectId: project.id, description })
+                  .then(() => {
+                    setDescriptionDirty(false);
+                    invalidate();
+                    notify("角色描述已儲存");
+                  })
+                  .catch((error: unknown) =>
+                    notify(error instanceof Error ? error.message : "儲存失敗"),
+                  );
+              }}
+              className="rounded-xl bg-[var(--surface-alt)] px-3 py-1.5 text-sm font-black disabled:opacity-50"
+            >
+              儲存描述
+            </button>
+            <fieldset className="flex items-center gap-2" disabled={!canWrite || generating !== null}>
+              <legend className="sr-only">已有圖片的格子如何處理</legend>
+              {(
+                [
+                  ["skip", "略過已有圖片"],
+                  ["overwrite", "覆蓋全部"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={mode === value}
+                  onClick={() => setMode(value)}
+                  className={`rounded-full px-3 py-1.5 text-sm font-black ${
+                    mode === value
+                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "bg-[var(--surface-alt)] text-[var(--dim)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </fieldset>
+            <button
+              type="button"
+              disabled={!canGenerate || generating !== null}
+              onClick={() => void generateAll()}
+              className="rounded-xl bg-[var(--text)] px-4 py-2 font-black text-[var(--bg)] disabled:opacity-40"
+            >
+              {generating
+                ? `生成中 ${generating.done}/${generating.total}（第 ${generating.slot} 格）…`
+                : "✨ 自動生成全部"}
+            </button>
+            {generating && (
+              <button
+                type="button"
+                onClick={() => {
+                  cancelRef.current = true;
+                  notify("將在目前這格完成後停止");
+                }}
+                className="rounded-xl bg-[var(--surface-alt)] px-4 py-2 font-black text-[var(--coral)]"
+              >
+                取消生成
+              </button>
+            )}
+          </div>
+          {!canGenerate && canWrite && (
+            <p className="mt-2 text-sm font-bold text-[var(--dim)]">
+              先上傳參考照片，或在「專案設定」填角色設定，才能自動生成。
+            </p>
+          )}
+          {generating && (
+            <div className="mt-3" role="status" aria-label={`生成進度 ${generating.done}/${generating.total}`}>
+              <ProgressBar
+                label={`生成中 ${generating.done}/${generating.total}・第 ${generating.slot} 格（每格約需數十秒）`}
+                value={generating.total ? generating.done / generating.total : 0}
+              />
+            </div>
+          )}
+          {failures.length > 0 && (
+            <ul className="mt-3 space-y-1">
+              {failures.map((failure) => (
+                <li
+                  key={failure.stickerId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--surface-alt)] px-3 py-2 text-sm"
+                >
+                  <span className="min-w-0 break-words font-bold text-[var(--coral)]">
+                    第 {failure.slot} 格失敗：{failure.message}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={generating !== null || !canWrite}
+                    onClick={() => void retryFailure(failure)}
+                    className="shrink-0 rounded-full bg-[var(--surface)] px-3 py-1 font-black disabled:opacity-50"
+                  >
+                    重試這一格
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -860,6 +1232,7 @@ function StickerEditor({
   const [playing, setPlaying] = useState(true);
   const [replayKey, setReplayKey] = useState(0);
   const [downloading, setDownloading] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const draft: Sticker = { ...sticker, phrase, expression, animType, intensity, frames, seconds, loops, note, checks };
@@ -963,7 +1336,11 @@ function StickerEditor({
           </div>
           {sticker.imageUrl && (
             <p className="mt-1 break-all text-sm text-[var(--dim)]">
-              {sticker.imageName}・原始 {sticker.imageWidth}×{sticker.imageHeight}・
+              {sticker.imageName}
+              {sticker.imageWidth && sticker.imageHeight
+                ? `・原始 ${sticker.imageWidth}×${sticker.imageHeight}`
+                : ""}
+              ・
               {sticker.imageSize ? formatBytes(sticker.imageSize) : ""}
               {sticker.imageMime !== "image/png" && "・非 PNG，匯出會轉 PNG，透明背景建議用 PNG"}
             </p>
@@ -982,6 +1359,30 @@ function StickerEditor({
           <div className="mt-2 flex flex-wrap gap-2">
             <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading || !canWrite} className="rounded-xl bg-[var(--accent)] px-4 py-2 font-black text-[var(--on-accent)] disabled:opacity-50">
               {uploading ? "上傳中…" : sticker.imageUrl ? "換一張圖" : "上傳圖片"}
+            </button>
+            <button
+              type="button"
+              disabled={!canWrite || generating || uploading}
+              onClick={() => {
+                if (phrase !== sticker.phrase || expression !== sticker.expression) {
+                  notify("台詞或表情已修改，請先按下方「儲存這一格」再生成");
+                  return;
+                }
+                setGenerating(true);
+                void api
+                  .generateStickerImage({ stickerId: sticker.id })
+                  .then(() => {
+                    invalidate();
+                    notify(`第 ${sticker.slot} 格已自動生成，記得檢查文字正確`);
+                  })
+                  .catch((error: unknown) =>
+                    notify(error instanceof Error ? error.message : "生成失敗，請重試"),
+                  )
+                  .finally(() => setGenerating(false));
+              }}
+              className="rounded-xl bg-[var(--text)] px-4 py-2 font-black text-[var(--bg)] disabled:opacity-40"
+            >
+              {generating ? "生成中…" : sticker.imageUrl ? "✨ 重新生成這一格" : "✨ 自動生成這一格"}
             </button>
             {sticker.imageUrl && (
               <>
