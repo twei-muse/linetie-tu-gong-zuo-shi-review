@@ -29,22 +29,37 @@ const submissionSchema = z.object({
 type Checks = z.infer<typeof checksSchema>;
 type Submission = z.infer<typeof submissionSchema>;
 
-// W-LT6-02: malformed JSON and valid-but-non-object JSON (number,
-// string, array) both fall back to defaults via the zod object schema;
-// migration 0007 also repairs such rows in place.
-function parseChecks(raw: string): Checks {
+// W-LT6-02/W-LT7-02: malformed JSON and valid-but-non-object JSON
+// (number, string, array) fall back to all defaults; an object with a
+// wrong-typed field defaults only that field, keeping correctly typed
+// sibling fields instead of zeroing the whole checklist. Migrations
+// 0007/0008 also repair such rows in place.
+function parseBooleanFields<T extends Record<string, boolean>>(
+  raw: string,
+  defaults: T,
+): T {
+  let parsed: unknown;
   try {
-    return checksSchema.parse(JSON.parse(raw));
+    parsed = JSON.parse(raw);
   } catch {
-    return checksSchema.parse({});
+    return { ...defaults };
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { ...defaults };
+  }
+  const record = parsed as Record<string, unknown>;
+  const out = { ...defaults };
+  for (const key of Object.keys(defaults) as (keyof T)[]) {
+    const value = record[key as string];
+    if (typeof value === "boolean") out[key] = value as T[keyof T];
+  }
+  return out;
+}
+function parseChecks(raw: string): Checks {
+  return parseBooleanFields(raw, checksSchema.parse({}));
 }
 function parseSubmission(raw: string): Submission {
-  try {
-    return submissionSchema.parse(JSON.parse(raw));
-  } catch {
-    return submissionSchema.parse({});
-  }
+  return parseBooleanFields(raw, submissionSchema.parse({}));
 }
 
 // LT-01: writes are owner/edit only. A peer (or a peer's Muse acting on

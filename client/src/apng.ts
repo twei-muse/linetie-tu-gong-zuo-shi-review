@@ -438,83 +438,111 @@ export function downloadBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-/** Read dimensions from the file header (PNG IHDR / JPEG SOF / WebP)
- * before decoding, so oversized images are rejected without allocating
- * a full bitmap (W-LT4-03). JPEG segments are walked with small slice
- * reads so a large EXIF block before SOF does not defeat the pixel
- * pre-check (W-LT5-02); padding 0xFF bytes before a marker and
- * standalone markers (TEM/RSTn/SOI, no length field) are handled, and
- * the walk is capped at 4096 segments as a sanity bound (W-LT6-03). */
-export async function headerDimensions(
-  file: Blob,
-): Promise<{ width: number; height: number } | null> {
-  const buf = new Uint8Array(await file.slice(0, 262144).arrayBuffer());
+/** Read dimensions and the sniffed format from the file header (PNG
+ * IHDR / JPEG SOF / WebP) before decoding, so oversized images are
+ * rejected without allocating a full bitmap (W-LT4-03). The format is
+ * sniffed from magic bytes, not the declared type, so the EXIF
+ * width/height-swap allowance can be limited to real JPEGs exactly as
+ * the server does (W-LT7-01).
+ *
+ * W-LT7-03: a JPEG is read once, whole, and its segments are scanned
+ * in memory — at most two reads total (header sniff + whole file),
+ * never a slice read per segment, so a crafted file with thousands of
+ * segments cannot force thousands of async slice reads. Uploads are
+ * capped at 12MB before this runs; the whole-file read is bounded at
+ * 16MiB, beyond which only the first 256KiB is scanned (a SOF beyond
+ * that in an oversized file is missed and the decode-size check still
+ * applies). Large-EXIF legal files are unaffected: EXIF segments are
+ * skipped by offset in memory. Padding 0xFF bytes and standalone
+ * markers (TEM/RSTn/SOI) are handled; the walk is capped at 4096
+ * segments as a sanity bound (W-LT6-03). */
+export type HeaderFormat = "png" | "jpeg" | "webp";
+export interface HeaderDimensions {
+  width: number;
+  height: number;
+  format: HeaderFormat;
+}
+
+const HEADER_SNIFF_BYTES = 262144;
+const HEADER_WHOLE_FILE_MAX = 16 * 1024 * 1024;
+
+function scanJpegDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  let offset = 2;
+  for (let guard = 0; guard < 4096 && offset < bytes.length; guard++) {
+    if (bytes[offset] !== 0xff) return null;
+    // Skip padding 0xFF bytes; the marker is the first non-FF byte.
+    let pos = offset + 1;
+    while (pos < bytes.length && bytes[pos] === 0xff) pos += 1;
+    if (pos >= bytes.length) return null;
+    const marker = bytes[pos] ?? 0;
+    if (marker === 0x00) return null;
+    if (marker === 0xd9 || marker === 0xda) return null; // EOI/SOS before SOF
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      offset = pos + 1; // standalone marker, no length field
+      continue;
+    }
+    if (pos + 3 >= bytes.length) return null;
+    const length = ((bytes[pos + 1] ?? 0) << 8) | (bytes[pos + 2] ?? 0);
+    if (length < 2) return null;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (pos + 7 >= bytes.length) return null;
+      return {
+        height: ((bytes[pos + 4] ?? 0) << 8) | (bytes[pos + 5] ?? 0),
+        width: ((bytes[pos + 6] ?? 0) << 8) | (bytes[pos + 7] ?? 0),
+      };
+    }
+    offset = pos + 1 + length;
+  }
+  return null;
+}
+
+export async function headerDimensions(file: Blob): Promise<HeaderDimensions | null> {
+  const buf = new Uint8Array(
+    await file.slice(0, Math.min(file.size, HEADER_SNIFF_BYTES)).arrayBuffer(),
+  );
   const u32be = (o: number) =>
     ((buf[o] ?? 0) * 0x1000000) +
     ((buf[o + 1] ?? 0) << 16) +
     ((buf[o + 2] ?? 0) << 8) +
     (buf[o + 3] ?? 0);
-  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50) {
-    return { width: u32be(16), height: u32be(20) };
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+  ) {
+    return { width: u32be(16), height: u32be(20), format: "png" };
   }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8) {
-    // Buffered byte reader over slice reads; segment payloads (EXIF
-    // etc.) are skipped by offset, never loaded whole.
-    let winStart = -1;
-    let win = new Uint8Array(0);
-    const byteAt = async (pos: number): Promise<number | undefined> => {
-      if (pos < winStart || pos >= winStart + win.length) {
-        win = new Uint8Array(await file.slice(pos, pos + 8192).arrayBuffer());
-        winStart = pos;
-      }
-      return win[pos - winStart];
-    };
-    let offset = 2;
-    for (let guard = 0; guard < 4096 && offset < file.size; guard++) {
-      if ((await byteAt(offset)) !== 0xff) return null;
-      // Skip padding 0xFF bytes; the marker is the first non-FF byte.
-      let pos = offset + 1;
-      let marker = await byteAt(pos);
-      while (marker === 0xff) {
-        pos += 1;
-        marker = await byteAt(pos);
-      }
-      if (marker === undefined || marker === 0x00) return null;
-      if (marker === 0xd9 || marker === 0xda) return null; // EOI/SOS before SOF
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
-        offset = pos + 1; // standalone marker, no length field
-        continue;
-      }
-      if (pos + 3 >= file.size) return null;
-      const length = ((await byteAt(pos + 1)) ?? 0) * 256 + ((await byteAt(pos + 2)) ?? 0);
-      if (length < 2) return null;
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        if (pos + 7 >= file.size) return null;
-        return {
-          height: ((await byteAt(pos + 4)) ?? 0) * 256 + ((await byteAt(pos + 5)) ?? 0),
-          width: ((await byteAt(pos + 6)) ?? 0) * 256 + ((await byteAt(pos + 7)) ?? 0),
-        };
-      }
-      offset = pos + 1 + length;
-    }
-    return null;
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    // One whole-file read (bounded) instead of per-segment slices.
+    const bytes =
+      file.size <= buf.length
+        ? buf
+        : file.size <= HEADER_WHOLE_FILE_MAX
+          ? new Uint8Array(await file.arrayBuffer())
+          : buf;
+    const dims = scanJpegDimensions(bytes);
+    return dims ? { ...dims, format: "jpeg" } : null;
   }
-  if (buf.length >= 30 && buf[0] === 0x52 && buf[8] === 0x57) {
+  if (
+    buf.length >= 30 &&
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
     const fourcc = String.fromCharCode(buf[12] ?? 0, buf[13] ?? 0, buf[14] ?? 0, buf[15] ?? 0);
     if (fourcc === "VP8X") {
       const w = (buf[24] ?? 0) | ((buf[25] ?? 0) << 8) | ((buf[26] ?? 0) << 16);
       const h = (buf[27] ?? 0) | ((buf[28] ?? 0) << 8) | ((buf[29] ?? 0) << 16);
-      return { width: w + 1, height: h + 1 };
+      return { width: w + 1, height: h + 1, format: "webp" };
     }
     if (fourcc === "VP8L" && buf[20] === 0x2f) {
       const bits =
         (buf[21] ?? 0) | ((buf[22] ?? 0) << 8) | ((buf[23] ?? 0) << 16) | ((buf[24] ?? 0) << 24);
-      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1, format: "webp" };
     }
     if (fourcc === "VP8 ") {
       return {
         width: ((buf[26] ?? 0) | ((buf[27] ?? 0) << 8)) & 0x3fff,
         height: ((buf[28] ?? 0) | ((buf[29] ?? 0) << 8)) & 0x3fff,
+        format: "webp",
       };
     }
   }

@@ -143,13 +143,17 @@ async function fileToUpload(file: File) {
     }
   }
   if (!width || !height) throw new Error("無法讀取圖片尺寸，檔案可能已損壞");
-  if (
-    header &&
-    !(
-      (header.width === width && header.height === height) ||
-      (header.width === height && header.height === width)
-    )
-  ) {
+  // W-LT7-01: the EXIF width/height swap is allowed only for a real
+  // (magic-byte sniffed) JPEG, exactly as the server enforces; PNG/WebP
+  // must match the header dimensions exactly, so the client never
+  // passes a file the server will reject.
+  const exactDims = header !== null && header.width === width && header.height === height;
+  const swappedDims =
+    header !== null &&
+    header.format === "jpeg" &&
+    header.width === height &&
+    header.height === width;
+  if (header && !exactDims && !swappedDims) {
     throw new Error("圖片檔頭尺寸與實際解碼不一致，檔案可能已損壞");
   }
   if (width * height > 25_000_000) {
