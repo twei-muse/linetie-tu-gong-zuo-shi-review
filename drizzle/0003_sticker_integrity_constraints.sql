@@ -98,30 +98,32 @@ SET
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
       AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
     ORDER BY s.id DESC LIMIT 1),
-  anim_type = COALESCE((SELECT s.anim_type FROM stickers s
+  anim_type = CASE WHEN anim_type = 'bounce' AND intensity = 5 AND frames = 8 AND seconds = 2 AND loops = 1 THEN COALESCE((SELECT s.anim_type FROM stickers s
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
       AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
-    ORDER BY s.id DESC LIMIT 1), anim_type),
-  intensity = COALESCE((SELECT s.intensity FROM stickers s
+    ORDER BY s.id DESC LIMIT 1), anim_type) ELSE anim_type END,
+  intensity = CASE WHEN anim_type = 'bounce' AND intensity = 5 AND frames = 8 AND seconds = 2 AND loops = 1 THEN COALESCE((SELECT s.intensity FROM stickers s
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
       AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
-    ORDER BY s.id DESC LIMIT 1), intensity),
-  frames = COALESCE((SELECT s.frames FROM stickers s
+    ORDER BY s.id DESC LIMIT 1), intensity) ELSE intensity END,
+  frames = CASE WHEN anim_type = 'bounce' AND intensity = 5 AND frames = 8 AND seconds = 2 AND loops = 1 THEN COALESCE((SELECT s.frames FROM stickers s
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
       AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
-    ORDER BY s.id DESC LIMIT 1), frames),
-  seconds = COALESCE((SELECT s.seconds FROM stickers s
+    ORDER BY s.id DESC LIMIT 1), frames) ELSE frames END,
+  seconds = CASE WHEN anim_type = 'bounce' AND intensity = 5 AND frames = 8 AND seconds = 2 AND loops = 1 THEN COALESCE((SELECT s.seconds FROM stickers s
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
       AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
-    ORDER BY s.id DESC LIMIT 1), seconds),
-  loops = COALESCE((SELECT s.loops FROM stickers s
+    ORDER BY s.id DESC LIMIT 1), seconds) ELSE seconds END,
+  loops = CASE WHEN anim_type = 'bounce' AND intensity = 5 AND frames = 8 AND seconds = 2 AND loops = 1 THEN COALESCE((SELECT s.loops FROM stickers s
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
       AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
-    ORDER BY s.id DESC LIMIT 1), loops),
-  checks = CASE WHEN checks = '{}' THEN COALESCE((SELECT s.checks FROM stickers s
-    WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
-      AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
-    ORDER BY s.id DESC LIMIT 1), checks) ELSE checks END
+    ORDER BY s.id DESC LIMIT 1), loops) ELSE loops END,
+  checks = COALESCE(json_patch(
+    (SELECT s.checks FROM stickers s
+      WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot
+        AND s.id <> stickers_new.id AND s.image_blob_key IS NOT NULL
+      ORDER BY s.id DESC LIMIT 1),
+    checks), checks)
 WHERE image_blob_key IS NULL
   AND EXISTS (SELECT 1 FROM stickers s
     WHERE s.project_id = stickers_new.project_id AND s.slot = stickers_new.slot

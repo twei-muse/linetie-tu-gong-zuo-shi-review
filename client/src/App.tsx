@@ -117,10 +117,62 @@ function bgClass(bg: PreviewBg): string {
   return "bg-[#1c2620]";
 }
 
+/** Read dimensions from the file header (PNG IHDR / JPEG SOF / WebP)
+ * before decoding, so oversized images are rejected without allocating
+ * a full bitmap (W-LT4-03). */
+async function headerDimensions(file: File): Promise<{ width: number; height: number } | null> {
+  const buf = new Uint8Array(await file.slice(0, 262144).arrayBuffer());
+  const u32be = (o: number) => (buf[o]! << 24) | (buf[o + 1]! << 16) | (buf[o + 2]! << 8) | buf[o + 3]!;
+  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50) {
+    return { width: u32be(16), height: u32be(20) };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) return null;
+      const marker = buf[offset + 1] ?? 0;
+      const length = ((buf[offset + 2] ?? 0) << 8) | (buf[offset + 3] ?? 0);
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return {
+          height: ((buf[offset + 5] ?? 0) << 8) | (buf[offset + 6] ?? 0),
+          width: ((buf[offset + 7] ?? 0) << 8) | (buf[offset + 8] ?? 0),
+        };
+      }
+      if (length < 2) return null;
+      offset += 2 + length;
+    }
+    return null;
+  }
+  if (buf.length >= 30 && buf[0] === 0x52 && buf[8] === 0x57) {
+    const fourcc = String.fromCharCode(buf[12]!, buf[13]!, buf[14]!, buf[15]!);
+    if (fourcc === "VP8X") {
+      const w = buf[24]! | (buf[25]! << 8) | (buf[26]! << 16);
+      const h = buf[27]! | (buf[28]! << 8) | (buf[29]! << 16);
+      return { width: w + 1, height: h + 1 };
+    }
+    if (fourcc === "VP8L" && buf[20] === 0x2f) {
+      const bits = buf[21]! | (buf[22]! << 8) | (buf[23]! << 16) | (buf[24]! << 24);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    if (fourcc === "VP8 ") {
+      return {
+        width: (buf[26]! | (buf[27]! << 8)) & 0x3fff,
+        height: (buf[28]! | (buf[29]! << 8)) & 0x3fff,
+      };
+    }
+  }
+  return null;
+}
+
 async function fileToUpload(file: File) {
+  const header = await headerDimensions(file);
+  if (header && header.width * header.height > 25_000_000) {
+    throw new Error(`圖片 ${header.width}×${header.height} 像素太大（上限 2500 萬像素），請縮小後再上傳`);
+  }
   const bitmap = await createImageBitmap(file).catch(() => null);
   let width = bitmap?.width ?? 0;
   let height = bitmap?.height ?? 0;
+  bitmap?.close();
   if (!bitmap) {
     const url = URL.createObjectURL(file);
     try {
@@ -137,6 +189,9 @@ async function fileToUpload(file: File) {
     }
   }
   if (!width || !height) throw new Error("無法讀取圖片尺寸，檔案可能已損壞");
+  if (header && (header.width !== width || header.height !== height)) {
+    throw new Error("圖片檔頭尺寸與實際解碼不一致，檔案可能已損壞");
+  }
   if (width * height > 25_000_000) {
     throw new Error(`圖片 ${width}×${height} 像素太大（上限 2500 萬像素），請縮小後再上傳`);
   }
@@ -159,6 +214,7 @@ export function App() {
   const projectsQuery = useQuery({ queryKey: ["projects"], queryFn: () => api.listProjects({}) });
   const projects = projectsQuery.data?.projects ?? [];
   const canWrite = projectsQuery.data?.canWrite ?? false;
+  const cleanupPending = projectsQuery.data?.cleanupPending ?? 0;
   const activeId = selectedId && projects.some((p) => p.id === selectedId) ? selectedId : (projects[0]?.id ?? null);
 
   const detailQuery = useQuery({
@@ -330,7 +386,7 @@ export function App() {
               </button>
               {!canWrite && (
                 <p className="mt-3 font-bold text-[var(--dim)]">
-                  你目前是唯讀權限，可以瀏覽與匯出，但不能新增、修改或刪除。
+                  你目前是唯讀權限，可以瀏覽與匯出下載，但不能新增、修改或刪除。
                 </p>
               )}
             </section>
@@ -385,7 +441,12 @@ export function App() {
 
               {!canWrite && (
                 <p className="mt-3 rounded-2xl bg-[var(--surface)] px-4 py-2.5 font-bold text-[var(--dim)]">
-                  你目前是唯讀權限，可以瀏覽與匯出，但不能新增、修改或刪除。
+                  你目前是唯讀權限，可以瀏覽與匯出下載，但不能新增、修改或刪除。
+                </p>
+              )}
+              {cleanupPending > 0 && (
+                <p className="mt-3 rounded-2xl bg-[var(--surface)] px-4 py-2.5 font-bold text-[var(--dim)]">
+                  有 {cleanupPending} 個舊圖片檔案待清理，系統會自動重試，不影響使用。
                 </p>
               )}
               {/* Desktop tabs */}
@@ -1147,6 +1208,9 @@ function ExportTab({
   const [generating, setGenerating] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // Generated blobs cached only until ZIP download (then released), so
+  // list generation + ZIP do not encode everything twice (W-LT4-04).
+  const blobCacheRef = useRef<Map<string, Blob>>(new Map());
   const missing = stickers.filter((s) => !s.imageUrl);
   // LT-06: only adopt a main/tab slot that exists AND has an image;
   // otherwise fall back to the first slot with an image.
@@ -1182,6 +1246,12 @@ function ExportTab({
     const controller = new AbortController();
     abortRef.current = controller;
     setGenerating(true);
+    blobCacheRef.current.clear();
+    const cacheBlob = async (name: string, make: () => Promise<Blob>): Promise<number> => {
+      const blob = await make();
+      blobCacheRef.current.set(name, blob);
+      return blob.size;
+    };
     const total = stickers.length + 2;
     let done = 0;
     const tick = (label: string) => {
@@ -1194,7 +1264,9 @@ function ExportTab({
       labeling("main.png");
       out.push({
         name: "main.png",
-        size: (await buildApng(mainSticker.imageUrl, 240, 240, mainSticker, { signal: controller.signal })).size,
+        size: await cacheBlob("main.png", () =>
+          buildApng(mainSticker.imageUrl!, 240, 240, mainSticker, { signal: controller.signal }),
+        ),
         meta: `主圖 240×240・第 ${mainSticker.slot} 格・${mainSticker.frames} 格・${mainSticker.seconds} 秒×${mainSticker.loops}`,
         kind: "main",
         slot: mainSticker.slot,
@@ -1203,7 +1275,9 @@ function ExportTab({
       labeling("tab.png");
       out.push({
         name: "tab.png",
-        size: (await buildStaticPng(tabSticker.imageUrl, 96, 74, { signal: controller.signal })).size,
+        size: await cacheBlob("tab.png", () =>
+          buildStaticPng(tabSticker.imageUrl!, 96, 74, { signal: controller.signal }),
+        ),
         meta: `標籤圖 96×74・第 ${tabSticker.slot} 格・靜態 PNG`,
         kind: "tab",
         slot: tabSticker.slot,
@@ -1214,7 +1288,9 @@ function ExportTab({
         labeling(`${String(s.slot).padStart(2, "0")}.png`);
         out.push({
           name: `${String(s.slot).padStart(2, "0")}.png`,
-          size: (await buildApng(s.imageUrl, 320, 270, s, { signal: controller.signal })).size,
+          size: await cacheBlob(`${String(s.slot).padStart(2, "0")}.png`, () =>
+            buildApng(s.imageUrl!, 320, 270, s, { signal: controller.signal }),
+          ),
           meta: `320×270・${s.frames} 格・${s.seconds} 秒×${s.loops} 循環・${ANIM_LABELS[s.animType]}`,
           kind: "sticker",
           slot: s.slot,
@@ -1243,11 +1319,26 @@ function ExportTab({
   };
 
   const regenerate = async (entry: ExportEntry, signal: AbortSignal): Promise<Blob> => {
+    const cached = blobCacheRef.current.get(entry.name);
+    if (cached) return cached;
     const source = stickers.find((s) => s.slot === entry.slot);
     if (!source?.imageUrl) throw new Error(`第 ${entry.slot} 格圖片已不存在，請重新產生清單`);
-    if (entry.kind === "main") return buildApng(source.imageUrl, 240, 240, source, { signal });
-    if (entry.kind === "tab") return buildStaticPng(source.imageUrl, 96, 74, { signal });
-    return buildApng(source.imageUrl, 320, 270, source, { signal });
+    const blob =
+      entry.kind === "main"
+        ? await buildApng(source.imageUrl, 240, 240, source, { signal })
+        : entry.kind === "tab"
+          ? await buildStaticPng(source.imageUrl, 96, 74, { signal })
+          : await buildApng(source.imageUrl, 320, 270, source, { signal });
+    // Re-verify against the 1MB limit and keep metadata truthful.
+    if (blob.size > ONE_MB) {
+      throw new Error(`${entry.name} 重新產生後 ${formatBytes(blob.size)} 超過 1MB，請減少格數或強度後重新產生清單`);
+    }
+    if (blob.size !== entry.size) {
+      setEntries((prev) =>
+        prev?.map((e) => (e.name === entry.name ? { ...e, size: blob.size } : e)) ?? prev,
+      );
+    }
+    return blob;
   };
 
   const downloadSingle = async (entry: ExportEntry) => {
@@ -1282,6 +1373,7 @@ function ExportTab({
         setProgress({ done: doneCount, total: entries.length, label: `打包 ${entry.name} 完成` });
       }
       const zip = builder.finish();
+      blobCacheRef.current.clear();
       downloadBlob(zip, `${project.title || "line-stickers"}.zip`);
       notify(`ZIP 已下載（${formatBytes(zip.size)}），可上傳 LINE Creators Market`);
     } catch (e) {

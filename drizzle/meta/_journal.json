@@ -29,6 +29,13 @@
       "when": 1798610394812,
       "tag": "0004_pending_blob_deletes_index",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798610900217,
+      "tag": "0005_repair_sticker_constraints",
+      "breakpoints": true
     }
   ]
 }

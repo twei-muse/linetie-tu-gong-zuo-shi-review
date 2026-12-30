@@ -76,3 +76,11 @@ bun run typecheck
 - 圖片驗證限制：server 做結構驗證（PNG chunk CRC＋串流 inflate 上限、JPEG marker／熵編碼掃描、WebP RIFF／partition），不是完整像素解碼；client 上傳前先以 createImageBitmap 解碼，偽造檔頭的損壞圖會先在 client 被擋。交錯 PNG 以 Adam7 預期尺寸串流核對。
 - 匯出記憶體：匯出清單只保留檔名／規格／大小 metadata，不保留 blob；單檔下載與 ZIP 打包時逐檔即時重產，ZIP 以 Blob parts 組裝、CRC 串流分段計算，峰值約一張 APNG。24 張真機耗時未實測。
 - 唯讀介面：編輯器欄位在唯讀身分下停用，避免誤以為可編輯。
+
+## 行為備註（W-LT4-01~05 修正）
+
+- 清理失敗訊息一致註明主操作已完成與待清理數量（不暴露 blob key、不拋原始 DB 錯誤）；待清理數量（cleanupPending）顯示在專案頁並自動重試，列表清理失敗不再無提示吞掉。清理刪除前檢查 blob 建立時間（最近一分鐘內重寫過就刷新記錄不刪）與引用再確認；上傳切換後再確認 blob 存在，head 查詢失敗會重試一次、仍無法確認就明確報錯而非誤判缺失重寫。競態窗口已縮小但無法完全消除（blob 刪除不在 DB 交易內）。
+- Migration：0003 修訂版採用舊圖時，動畫設定只在保留列仍為預設值時才採用（不覆蓋既有設定），檢查清單以 json_patch 合併（保留列優先）。新增 0005 冪等重建 stickers（FK＋(project_id, slot) unique＋pending 表／索引），未套用 0003 約束的環境也會修復；合併策略同 0003 修訂版。
+- 圖片驗證：client 上傳前先讀檔頭尺寸（PNG IHDR／JPEG SOF／WebP）擋超過 2500 萬像素，再解碼並比對檔頭與實際尺寸一致，ImageBitmap 用後 close。server PNG 驗證補 filter byte（0..4，含 Adam7 逐列）與 PLTE 完整性（長度、colorType 3 必須有 PLTE）；JPEG／WebP server 仍為結構驗證、非完整像素解碼（限制同 W-LT3 備註）。
+- 匯出：產物快取至 ZIP 下載後釋放，避免清單與打包各編碼一遍（取代 W-LT3「逐檔即時重產、峰值約一張 APNG」做法）；ZipBuilder parts 保留 entry blob 引用直到 finish（Blob 可能落盤），峰值約整組 ZIP 大小。快取未命中而重產時會再驗單檔 ≤1MB 並同步更新清單大小 metadata。24 張真機耗時未實測。
+- 唯讀（view/use）可以瀏覽與匯出下載（單檔 APNG／ZIP），不可新增、修改、刪除或上傳；寫入只允許 owner/edit，server 逐一檢查。

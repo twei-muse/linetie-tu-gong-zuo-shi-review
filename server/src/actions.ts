@@ -188,7 +188,12 @@ async function sweepProjectBlobs(ctx: Ctx, projectId: number) {
   const referenced = new Set(remaining.map((r) => r.key).filter(Boolean));
   // W-LT3-01: list/insert failures are surfaced, never swallowed, so an
   // untracked orphan cannot hide behind a successful-looking delete.
-  const listed = await ctx.blobs.list(`stickers/${projectId}/`);
+  let listed;
+  try {
+    listed = await ctx.blobs.list(`stickers/${projectId}/`);
+  } catch {
+    throw new Error("主操作已完成，但舊圖片掃描失敗，可能留下孤兒檔案，稍後操作會自動再掃描清理");
+  }
   const failed: string[] = [];
   for (const item of listed) {
     if (!referenced.has(item.key)) {
@@ -203,11 +208,11 @@ async function sweepProjectBlobs(ctx: Ctx, projectId: number) {
     }
   }
   if (failed.length > 0) {
-    throw new Error(`舊圖片清理記錄失敗（${failed.join("、")}），可能留下孤兒檔案，請稍後再操作一次`);
+    throw new Error(`主操作已完成，但 ${failed.length} 個舊圖片清理記錄失敗，可能留下孤兒檔案，稍後操作會自動再掃描清理`);
   }
 }
 
-async function processPendingBlobDeletes(ctx: Ctx) {
+async function processPendingBlobDeletes(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
   // Grace period: a sweep candidate may belong to an upload still in
   // flight; only delete records older than one minute. Uploads also
@@ -230,14 +235,34 @@ async function processPendingBlobDeletes(ctx: Ctx) {
       await db.delete(schema.pendingBlobDeletes).where(eq(schema.pendingBlobDeletes.id, row.id));
       continue;
     }
+    // Last-moment checks: if the blob was (re)written recently it may
+    // belong to an upload still switching; refresh the record instead.
+    const head = await ctx.blobs.head(row.blobKey).catch(() => undefined);
+    if (head && Date.now() - head.createdAtMs < 60_000) {
+      await db
+        .update(schema.pendingBlobDeletes)
+        .set({ createdAt: new Date() })
+        .where(eq(schema.pendingBlobDeletes.id, row.id));
+      continue;
+    }
+    const [refAgain] = await db
+      .select({ id: schema.stickers.id })
+      .from(schema.stickers)
+      .where(eq(schema.stickers.imageBlobKey, row.blobKey));
+    if (refAgain) {
+      await db.delete(schema.pendingBlobDeletes).where(eq(schema.pendingBlobDeletes.id, row.id));
+      continue;
+    }
     try {
       await ctx.blobs.delete(row.blobKey);
       await db.delete(schema.pendingBlobDeletes).where(eq(schema.pendingBlobDeletes.id, row.id));
     } catch {
       // Still failing; the row stays as the tracked retry record and is
-      // retried on the next write instead of being swallowed.
+      // retried on the next write/read instead of being swallowed.
     }
   }
+  const remaining = await db.select({ id: schema.pendingBlobDeletes.id }).from(schema.pendingBlobDeletes);
+  return remaining.length;
 }
 
 function slotValues(projectId: number, slot: number) {
@@ -359,6 +384,7 @@ async function validateImageStructure(
     let bitDepth = 8;
     let colorType = 6;
     let interlace = 0;
+    let seenPlte = false;
     const idatParts: Uint8Array[] = [];
     while (offset + 12 <= bytes.length) {
       const length = readU32be(bytes, offset);
@@ -377,7 +403,14 @@ async function validateImageStructure(
         interlace = bytes[offset + 20] ?? 0;
         if (![1, 2, 4, 8, 16].includes(bitDepth) || ![0, 2, 3, 4, 6].includes(colorType)) fail();
       }
-      if (type === "IDAT") idatParts.push(bytes.slice(offset + 8, offset + 8 + length));
+      if (type === "PLTE") {
+        seenPlte = true;
+        if (length % 3 !== 0 || length / 3 > 2 ** bitDepth) fail();
+      }
+      if (type === "IDAT") {
+        if (colorType === 3 && !seenPlte) fail();
+        idatParts.push(bytes.slice(offset + 8, offset + 8 + length));
+      }
       if (type === "IEND") {
         seenIend = true;
         break;
@@ -412,7 +445,23 @@ async function validateImageStructure(
         if (pw > 0 && ph > 0) expected += ph * (1 + rowBytesFor(pw));
       }
     }
+    const rowStrides: number[] = [];
+    if (interlace === 0) {
+      for (let i = 0; i < dims.height; i++) rowStrides.push(1 + rowBytesFor(dims.width));
+    } else {
+      const passes: [number, number, number, number][] = [
+        [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4],
+        [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
+      ];
+      for (const [x0, y0, dx, dy] of passes) {
+        const pw = dims.width > x0 ? Math.ceil((dims.width - x0) / dx) : 0;
+        const ph = dims.height > y0 ? Math.ceil((dims.height - y0) / dy) : 0;
+        for (let i = 0; i < ph; i++) rowStrides.push(1 + rowBytesFor(pw));
+      }
+    }
     let inflatedLength = 0;
+    let rowIndex = 0;
+    let posInRow = 0;
     try {
       const stream = new Blob([idat.buffer as ArrayBuffer])
         .stream()
@@ -421,6 +470,21 @@ async function validateImageStructure(
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (value) {
+          // Validate each row's filter byte (0..4) without retaining data.
+          let i = 0;
+          while (i < value.length && rowIndex < rowStrides.length) {
+            if (posInRow === 0 && (value[i] ?? 0) > 4) fail();
+            const stride = rowStrides[rowIndex] ?? 1;
+            const take = Math.min(stride - posInRow, value.length - i);
+            i += take;
+            posInRow += take;
+            if (posInRow >= stride) {
+              rowIndex += 1;
+              posInRow = 0;
+            }
+          }
+        }
         inflatedLength += value?.length ?? 0;
         if (inflatedLength > expected) {
           await reader.cancel().catch(() => undefined);
@@ -504,6 +568,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({
       canWrite: z.boolean(),
+      cleanupPending: z.number(),
       projects: z.array(
         projectShape.extend({
           imagesDone: z.number(),
@@ -516,7 +581,17 @@ export const Actions = {
       // Cleanup also runs on read for writable viewers, so pending blobs
       // do not wait for the next write. Failures stay tracked in
       // pending_blob_deletes and must not break listing.
-      if (canWrite(ctx)) await processPendingBlobDeletes(ctx).catch(() => undefined);
+      let cleanupPending = 0;
+      if (canWrite(ctx)) {
+        cleanupPending = await processPendingBlobDeletes(ctx).catch(async () => {
+          const rows = await ctx
+            .db<typeof schema>()
+            .select({ id: schema.pendingBlobDeletes.id })
+            .from(schema.pendingBlobDeletes)
+            .catch(() => []);
+          return rows.length;
+        });
+      }
       const db = ctx.db<typeof schema>();
       // LT-12: progress aggregated in SQL instead of loading every sticker.
       const checkSum = (key: string) =>
@@ -548,6 +623,7 @@ export const Actions = {
         .orderBy(desc(schema.projects.updatedAt));
       return {
         canWrite: canWrite(ctx),
+        cleanupPending,
         projects: rows.map((row) => ({
           ...projectOut(row),
           imagesDone: Number(row.imagesDone),
@@ -736,11 +812,21 @@ export const Actions = {
             })
             .where(eq(schema.projects.id, args.id)),
         ]);
+        let pendingFailed = 0;
         for (const key of tailKeys) {
-          await db
-            .insert(schema.pendingBlobDeletes)
-            .values({ blobKey: key })
-            .onConflictDoNothing();
+          try {
+            await db
+              .insert(schema.pendingBlobDeletes)
+              .values({ blobKey: key })
+              .onConflictDoNothing();
+          } catch {
+            pendingFailed += 1;
+          }
+        }
+        if (pendingFailed > 0) {
+          throw new Error(
+            `主操作已完成，但 ${pendingFailed} 個舊圖片待清理記錄失敗，可能留下孤兒檔案，稍後操作會自動再掃描清理`,
+          );
         }
         await sweepProjectBlobs(ctx, args.id);
         await processPendingBlobDeletes(ctx);
@@ -771,11 +857,21 @@ export const Actions = {
         db.delete(schema.stickers).where(eq(schema.stickers.projectId, args.id)),
         db.delete(schema.projects).where(eq(schema.projects.id, args.id)),
       ]);
+      let pendingFailed = 0;
       for (const key of keys) {
-        await db
-          .insert(schema.pendingBlobDeletes)
-          .values({ blobKey: key })
-          .onConflictDoNothing();
+        try {
+          await db
+            .insert(schema.pendingBlobDeletes)
+            .values({ blobKey: key })
+            .onConflictDoNothing();
+        } catch {
+          pendingFailed += 1;
+        }
+      }
+      if (pendingFailed > 0) {
+        throw new Error(
+          `主操作已完成，但 ${pendingFailed} 個舊圖片待清理記錄失敗，可能留下孤兒檔案，稍後操作會自動再掃描清理`,
+        );
       }
       await sweepProjectBlobs(ctx, args.id);
       await processPendingBlobDeletes(ctx);
@@ -956,8 +1052,17 @@ export const Actions = {
       }
       // W-LT3-01: if a cleanup sweep removed the new blob mid-upload,
       // re-put it so the DB reference can never dangle.
-      const head = await ctx.blobs.head(key).catch(() => null);
-      if (!head) await ctx.blobs.put(key, bytes, { contentType: sniffed });
+      let head: Awaited<ReturnType<typeof ctx.blobs.head>> | undefined;
+      try {
+        head = await ctx.blobs.head(key);
+      } catch {
+        head = await ctx.blobs.head(key).catch(() => undefined);
+      }
+      if (head === null) {
+        await ctx.blobs.put(key, bytes, { contentType: sniffed });
+      } else if (head === undefined) {
+        throw new Error("圖片已上傳，但無法確認檔案狀態，請重新整理確認，必要時重新上傳");
+      }
       // DB now points at the new blob; only then delete the old one.
       if (row.imageBlobKey) await deleteBlobTracked(ctx, row.imageBlobKey);
       ctx.invalidateQueries();
